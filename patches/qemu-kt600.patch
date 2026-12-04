@@ -1,5 +1,5 @@
 diff --git a/hw/audio/via-ac97.c b/hw/audio/via-ac97.c
-index 9d61283542..b28d897ba8 100644
+index 9d61283542..dde7149e8d 100644
 --- a/hw/audio/via-ac97.c
 +++ b/hw/audio/via-ac97.c
 @@ -76,9 +76,9 @@ static void codec_reset(ViaAC97State *s)
@@ -15,7 +15,90 @@ index 9d61283542..b28d897ba8 100644
  }
  
  static uint16_t codec_read(ViaAC97State *s, uint8_t addr)
-@@ -527,9 +527,28 @@ static const TypeInfo via_mc97_info = {
+@@ -242,6 +242,31 @@ static void open_voice_out(ViaAC97State *s)
+     s->vo = audio_be_open_out(s->audio_be, s->vo, "via-ac97.out", s, out_cb, &as);
+ }
+ 
++/*
++ * Execute an AC'97 codec access command from the 32-bit register at 0x80.
++ * Bit 23 selects a read, bits 22:16 hold the codec register index and the
++ * low 16 bits hold the data.  The controller sets bit 25 (primary codec
++ * data valid) once a read has completed.
++ */
++static void ac97_cmd_exec(ViaAC97State *s, uint32_t val)
++{
++    unsigned codec = val >> 30;
++    unsigned reg = (val >> 16) & 0x7f;
++    uint16_t data;
++
++    if (codec != 0) {
++        /* Only the primary codec is wired up. */
++        data = 0xffff;
++    } else if (val & BIT(23)) {
++        data = codec_read(s, reg);
++    } else {
++        data = val & 0xffff;
++        codec_write(s, reg, data);
++    }
++    s->ac97_cmd = (val & 0xc0ff0000U) | data | BIT(25);
++    trace_via_ac97_cmd_exec(codec, reg, data, !!(val & BIT(23)));
++}
++
+ static uint64_t sgd_read(void *opaque, hwaddr addr, unsigned size)
+ {
+     ViaAC97State *s = opaque;
+@@ -269,8 +294,10 @@ static uint64_t sgd_read(void *opaque, hwaddr addr, unsigned size)
+     case 0x10:
+         /* silence unimplemented log message that happens at every IRQ */
+         break;
+-    case 0x80:
+-        val = s->ac97_cmd;
++    case 0x80 ... 0x83:
++        /* AC'97 codec access register, also accessed byte-wise. */
++        val = (s->ac97_cmd >> ((addr - 0x80) * 8)) &
++              ((1ULL << (size * 8)) - 1);
+         break;
+     case 0x84:
+         val = s->aur.stat & STAT_FLAG;
+@@ -348,20 +375,25 @@ static void sgd_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
+         s->aur.base = val & ~1ULL;
+         s->aur.curr = s->aur.base;
+         break;
+-    case 0x80:
+-        if (val >> 30) {
+-            /* we only have primary codec */
+-            break;
+-        }
+-        if (val & BIT(23)) { /* read reg */
+-            s->ac97_cmd = val & 0xc0ff0000ULL;
+-            s->ac97_cmd |= codec_read(s, (val >> 16) & 0x7f);
+-            s->ac97_cmd |= BIT(25); /* data valid */
+-        } else {
+-            s->ac97_cmd = val & 0xc0ffffffULL;
+-            codec_write(s, (val >> 16) & 0x7f, val);
++    case 0x80 ... 0x83:
++    {
++        unsigned shift = (addr - 0x80) * 8;
++        uint64_t mask = ((1ULL << (size * 8)) - 1) << shift;
++
++        /*
++         * The codec access register is a 32-bit register that some guest
++         * drivers access byte by byte.  Assemble the value from the byte
++         * lanes, then issue the command when the register index is
++         * written (Windows) or when the whole register is written at once
++         * (Linux).
++         */
++        s->ac97_cmd = (s->ac97_cmd & ~mask) |
++                      (((uint64_t)val << shift) & mask);
++        if (addr == 0x82 || (addr == 0x80 && size == 4)) {
++            ac97_cmd_exec(s, s->ac97_cmd);
+         }
+         break;
++    }
+     case 0xc:
+     case 0x84:
+         /* Read only */
+@@ -527,9 +559,31 @@ static const TypeInfo via_mc97_info = {
      },
  };
  
@@ -29,6 +112,9 @@ index 9d61283542..b28d897ba8 100644
 +
 +    k->device_id = PCI_DEVICE_ID_VIA_8237_AC97;
 +    k->revision = 0x60;
++    /* Subsystem ID used by VIA's own AC'97 drivers. */
++    k->subsystem_vendor_id = PCI_VENDOR_ID_VIA;
++    k->subsystem_id = 0x4552;
 +}
 +
 +static const TypeInfo vt8237_ac97_info = {
@@ -565,10 +651,10 @@ index 6bb73b8731..4de152069e 100644
  i386_ss.add(when: 'CONFIG_MICROVM', if_true: files('x86-common.c', 'microvm.c', 'acpi-microvm.c', 'microvm-dt.c'))
  i386_ss.add(when: 'CONFIG_NITRO_ENCLAVE', if_true: files('nitro_enclave.c'))
 diff --git a/hw/ide/via.c b/hw/ide/via.c
-index 6c0610ff41..4fe7359190 100644
+index 6c0610ff41..70e0d72d8c 100644
 --- a/hw/ide/via.c
 +++ b/hw/ide/via.c
-@@ -272,9 +272,187 @@ static const TypeInfo via_ide_info = {
+@@ -272,9 +272,218 @@ static const TypeInfo via_ide_info = {
      .class_init    = via_ide_class_init,
  };
  
@@ -608,15 +694,22 @@ index 6c0610ff41..4fe7359190 100644
 +        return 0;
 +    }
 +
++    uint64_t val;
++
 +    switch (reg) {
 +    case VIA_SATA_SCR_STATUS:
 +        /* DET=3 (device present and phy ready), SPD=1, IPM=1 */
-+        return via_sata_link_up(s, port) ? 0x113 : 0;
++        val = via_sata_link_up(s, port) ? 0x113 : 0;
++        break;
 +    case VIA_SATA_SCR_CONTROL:
-+        return s->scr_control[port];
++        val = s->scr_control[port];
++        break;
 +    default:
-+        return 0;
++        val = 0;
++        break;
 +    }
++    trace_via_sata_scr_read(port, reg, val);
++    return val;
 +}
 +
 +static void via_sata_scr_write(void *opaque, hwaddr addr,
@@ -630,6 +723,7 @@ index 6c0610ff41..4fe7359190 100644
 +        return;
 +    }
 +
++    trace_via_sata_scr_write(port, reg, val);
 +    if (reg == VIA_SATA_SCR_CONTROL) {
 +        s->scr_control[port] = val;
 +    }
@@ -663,6 +757,17 @@ index 6c0610ff41..4fe7359190 100644
 +                 PCI_COMMAND_IO | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
 +    pci_set_word(pci_conf + PCI_STATUS, PCI_STATUS_DEVSEL_MEDIUM);
 +
++    /*
++     * SATA control registers, as programmed by a PC BIOS before handing
++     * the controller to the OS.  The Windows VIA RAID driver expects the
++     * channels to be enabled here; the Linux sata_via driver programs
++     * these bits itself, but the Windows driver only reads them back.
++     */
++    pci_conf[0x40] = 0x03; /* SATA channel enable: both ports */
++    pci_conf[0x41] = 0x03; /* SATA interrupt gate: both ports */
++    pci_conf[0x42] = 0xf0; /* native mode: all four task files */
++    pci_conf[0x52] |= 0x04; /* VT6420 FIFO watermark workaround */
++
 +    /* IDE timing registers, as programmed by a PC BIOS. */
 +    pci_set_long(pci_conf + 0x50, 0xa8a8a8a8);
 +    pci_set_long(pci_conf + 0x54, 0x00000004);
@@ -676,6 +781,16 @@ index 6c0610ff41..4fe7359190 100644
 +    int i;
 +
 +    pci_config_set_interrupt_pin(dev->config, 1);
++
++    /*
++     * The Windows VIA RAID driver switches the controller to the native
++     * programming interface by writing the class-code dword at 0x08
++     * (prog-if 0x80 -> 0x8f).  Real VT6420 hardware honours that write;
++     * QEMU marks the class/revision bytes read-only by default, so let
++     * the prog-if byte through explicitly.
++     */
++    dev->wmask[PCI_CLASS_PROG] = 0xff;
++    dev->cmask[PCI_CLASS_PROG] = 0x00;
 +
 +    memory_region_init_io(&d->data_bar[0], OBJECT(d), &pci_ide_data_le_ops,
 +                          &d->bus[0], "vt6420-sata0-data", 8);
@@ -738,6 +853,8 @@ index 6c0610ff41..4fe7359190 100644
 +    k->exit = via_sata_exitfn;
 +    k->vendor_id = PCI_VENDOR_ID_VIA;
 +    k->device_id = PCI_DEVICE_ID_VIA_8237_SATA;
++    k->subsystem_vendor_id = PCI_VENDOR_ID_VIA;
++    k->subsystem_id = PCI_DEVICE_ID_VIA_8237_SATA;
 +    k->revision = 0x80;
 +    k->class_id = PCI_CLASS_STORAGE_RAID;
 +}

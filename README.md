@@ -18,9 +18,9 @@
 | Alpine Linux 6.6 32 位启动 | ✅ 已验证（串口登录） |
 | ACPI（VIA PM / PIRQ） | ✅ 无 Error/Warning，link 10/10/11/11 |
 | PS/2 键盘 / 鼠标 | ✅ 已验证 |
-| SATA（VT6420，`sata_via`） | ✅ 链路 up，识别硬盘 |
+| SATA（VT6420，`sata_via`） | ✅ Linux 链路 up；Windows 用 `viamraid` 驱动绑定（裸盘需先建 RAID 卷） |
 | USB 2.0（3×UHCI + 1×EHCI） | ✅ 4 个总线，设备枚举正常 |
-| AC'97 音频 | ✅ 控制器识别（驱动见下） |
+| AC'97 音频 | ✅ VIA WDM 驱动可安装、编解码器有实际寄存器活动（默认 `-audio sdl`） |
 | 串口 ×2 / 并口 / 软驱 | ✅ 已验证 |
 | 3dfx Voodoo3 PCI（可选） | ✅ XP 安装界面 / VGA 文本已实测 |
 | 真实主板 BIOS 直接启动 | ❌ 不可用（见“已知限制”） |
@@ -98,6 +98,21 @@ qemu-system-x86_64 \
   -drive if=none,id=sata0,format=raw,file=sata.img \
   -device ide-hd,drive=sata0,bus=sata.0
 ```
+
+### 音频（AC'97 + SDL）
+
+VT8237 的 AC'97 控制器（`1106:3059`，subsystem `1106:4552`，VT1612A codec）
+在 Windows 里用 VIA 的 WDM 驱动（`VIAUDIO.INF`，在 `drivers.iso` 内）：
+
+```bash
+qemu-system-x86_64 -M kt600 -bios bios.bin -m 512 -audio sdl \
+  -drive if=none,id=hda,format=qcow2,file=winxp.qcow2 \
+  -device ide-hd,drive=hda,bus=ide.0 -boot order=c
+```
+
+`-audio sdl` 使用宿主 SDL 音频后端；也可换成 `-audio dsound` 或
+`-audio wav,path=out.wav` 便于抓取输出。装完驱动后设备管理器中的
+“多媒体音频控制器”即消失，系统声音可正常播放。
 
 ### 3dfx Voodoo3（可选）
 

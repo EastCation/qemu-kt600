@@ -4,13 +4,30 @@ MoeRain C-KT600L — QEMU `kt600` v0.1.0
 First public snapshot of the VIA **KT600 + VT8237** Socket A machine
 (MoeRain C-KT600L), targeting 32-bit Linux and Windows XP/2000.
 
+Update 2026-12-05
+-----------------
+- AC'97: report the VIA VT1612A codec IDs (`1106:1612`), subsystem
+  `1106:4552`, revision `0x60`; implement byte-lane access to the AC'97
+  command register so the VIA WDM driver's 8/16-bit accesses work.
+  `VIAUDIO.INF` now matches and installs.
+- SATA (VT6420): allow the guest to write `PCI_CLASS_PROG` (the Windows
+  `viamraid` driver writes `0x01048f06`, switching prog-if `0x80` -> `0x8f`)
+  and expose subsystem `1106:3149`.
+- Runtime: every install/start script now passes `-audio sdl`; bundled QEMU
+  executable refreshed to include the fixes above.
+
 Tested
 ------
 - Windows XP SP3 (Simplified Chinese) installs and boots from PATA.
 - Alpine Linux 6.6 (32-bit) boots to login over serial.
-- 3× UHCI + 1× EHCI (VT8237 topology), VT6420 SATA (`sata_via`),
-  VT8237 AC'97, RTL8139, PS/2 keyboard/mouse, 2× serial, parallel, floppy.
+- 3× UHCI + 1× EHCI (VT8237 topology), RTL8139, PS/2 keyboard/mouse,
+  2× serial, parallel, floppy.
 - ACPI: VIA PM + 4-bit PIRQ links at 10/10/11/11, no errors.
+- VT8237 AC'97: VIA WDM driver (`VIAUDIO.INF`) installs and programs the
+  codec; runtime scripts use `-audio sdl`.
+- VT6420 SATA: config space accepts the `viamraid` driver's prog-if write;
+  the controller binds without warnings (single blank disks still need a
+  RAID volume to be enumerated, as on real hardware).
 
 Assets
 ------
@@ -40,9 +57,10 @@ none is bundled):
 On first boot press a key at the CD prompt; on the post-copy reboot press
 nothing so it continues from the hard disk.
 
-Runtime includes `SDL3.dll` (required by the bundled SDL2 build).
+Runtime includes `SDL2.dll` (the bundled QEMU links SDL2; `SDL3.dll` is also
+present for builds that need it).
 
-SHA-256: `d0ff32b57e496eae7ca928ddf0968e4bc042be987ef039c0861947d548923913`
+SHA-256: `1d8f8f0ff677bb1f4f300885a2546bde2e91773925c537d0db19535f9a6dec3c`
 
 Build
 -----
