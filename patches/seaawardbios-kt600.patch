@@ -1,0 +1,96 @@
+diff --git a/scripts/buildversion.py b/scripts/buildversion.py
+index 8875497c..9855e9f6 100755
+--- a/scripts/buildversion.py
++++ b/scripts/buildversion.py
+@@ -71,7 +71,8 @@ def tool_versions(tools):
+     success = 0
+     for tool in tools:
+         # Extract first line from "tool --version" output
+-        verstr = check_output("%s --version" % (tool,)).split('\n')[0]
++        ver = check_output("%s --version" % (tool,))
++        verstr = ver.splitlines()[0] if ver else ""
+         # Check if this tool looks like a binutils program
+         isbinutils = 0
+         if verstr.startswith('GNU '):
+diff --git a/src/fw/paravirt.c b/src/fw/paravirt.c
+index 1775bd48..278a63a6 100644
+--- a/src/fw/paravirt.c
++++ b/src/fw/paravirt.c
+@@ -215,6 +215,9 @@ static void qemu_detect(void)
+     case 0x29c0:
+         dprintf(1, "Running on QEMU (q35)\n");
+         break;
++    case 0x3189:
++        dprintf(1, "Running on QEMU (VIA KT600)\n");
++        break;
+     default:
+         dprintf(1, "Running on QEMU (unknown nb: %04x:%04x)\n", v, d);
+         break;
+diff --git a/src/fw/pciinit.c b/src/fw/pciinit.c
+index 5903fa26..0b5f3164 100644
+--- a/src/fw/pciinit.c
++++ b/src/fw/pciinit.c
+@@ -513,6 +513,9 @@ static void mch_mem_addr_setup(struct pci_device *dev, void *arg)
+ static const struct pci_device_id pci_platform_tbl[] = {
+     PCI_DEVICE(PCI_VENDOR_ID_INTEL, PCI_DEVICE_ID_INTEL_82441,
+                i440fx_mem_addr_setup),
++    /* QEMU VIA KT600 north bridge model uses i440fx-style memory setup */
++    PCI_DEVICE(PCI_VENDOR_ID_VIA, PCI_DEVICE_ID_VIA_8377_0,
++               i440fx_mem_addr_setup),
+     PCI_DEVICE(PCI_VENDOR_ID_INTEL, PCI_DEVICE_ID_INTEL_Q35_MCH,
+                mch_mem_addr_setup),
+     PCI_DEVICE_END
+diff --git a/src/fw/shadow.c b/src/fw/shadow.c
+index 8930616e..d83956d7 100644
+--- a/src/fw/shadow.c
++++ b/src/fw/shadow.c
+@@ -112,6 +112,7 @@ make_bios_readonly_intel(u16 bdf, u32 pam0)
+ }
+ 
+ static int ShadowBDF = -1;
++static u32 ShadowPAM0;
+ 
+ // Make the 0xc0000-0x100000 area read/writable.
+ void
+@@ -133,6 +134,7 @@ make_bios_writable(void)
+             make_bios_writable_intel(bdf, I440FX_PAM0);
+             code_mutable_preinit();
+             ShadowBDF = bdf;
++            ShadowPAM0 = I440FX_PAM0;
+             return;
+         }
+         if (vendor == PCI_VENDOR_ID_INTEL
+@@ -140,6 +142,20 @@ make_bios_writable(void)
+             make_bios_writable_intel(bdf, Q35_HOST_BRIDGE_PAM0);
+             code_mutable_preinit();
+             ShadowBDF = bdf;
++            ShadowPAM0 = Q35_HOST_BRIDGE_PAM0;
++            return;
++        }
++        /*
++         * The QEMU VIA KT600 north bridge model (1106:3189) exposes the
++         * same PAM registers as the i440fx, so it can use the identical
++         * shadow setup.
++         */
++        if (vendor == PCI_VENDOR_ID_VIA
++            && device == PCI_DEVICE_ID_VIA_8377_0) {
++            make_bios_writable_intel(bdf, I440FX_PAM0);
++            code_mutable_preinit();
++            ShadowBDF = bdf;
++            ShadowPAM0 = I440FX_PAM0;
+             return;
+         }
+     }
+@@ -159,11 +175,7 @@ make_bios_readonly(void)
+         return;
+     }
+ 
+-    u16 device = pci_config_readw(ShadowBDF, PCI_DEVICE_ID);
+-    if (device == PCI_DEVICE_ID_INTEL_82441)
+-        make_bios_readonly_intel(ShadowBDF, I440FX_PAM0);
+-    else
+-        make_bios_readonly_intel(ShadowBDF, Q35_HOST_BRIDGE_PAM0);
++    make_bios_readonly_intel(ShadowBDF, ShadowPAM0);
+ }
+ 
+ void

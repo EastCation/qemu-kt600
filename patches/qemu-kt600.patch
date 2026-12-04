@@ -1,0 +1,1406 @@
+diff --git a/hw/audio/via-ac97.c b/hw/audio/via-ac97.c
+index 9d61283542..b28d897ba8 100644
+--- a/hw/audio/via-ac97.c
++++ b/hw/audio/via-ac97.c
+@@ -76,9 +76,9 @@ static void codec_reset(ViaAC97State *s)
+     CODEC_REG(s, AC97_Extended_Audio_Ctrl_Stat) = 0x0400;
+     CODEC_REG(s, AC97_PCM_Front_DAC_Rate) = 48000;
+     CODEC_REG(s, AC97_PCM_LR_ADC_Rate) = 48000;
+-    /* Sigmatel 9766 (STAC9766) */
+-    CODEC_REG(s, AC97_Vendor_ID1) = 0x8384;
+-    CODEC_REG(s, AC97_Vendor_ID2) = 0x7666;
++    /* VIA VT1612A, the 2-channel codec used on the KT600 boards */
++    CODEC_REG(s, AC97_Vendor_ID1) = 0x1106;
++    CODEC_REG(s, AC97_Vendor_ID2) = 0x1612;
+ }
+ 
+ static uint16_t codec_read(ViaAC97State *s, uint8_t addr)
+@@ -527,9 +527,28 @@ static const TypeInfo via_mc97_info = {
+     },
+ };
+ 
++/*
++ * VT8237 variant of the AC'97 controller.  Same implementation, but with
++ * the device ID and revision used by the VT8237 south bridge.
++ */
++static void vt8237_ac97_class_init(ObjectClass *klass, const void *data)
++{
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++
++    k->device_id = PCI_DEVICE_ID_VIA_8237_AC97;
++    k->revision = 0x60;
++}
++
++static const TypeInfo vt8237_ac97_info = {
++    .name          = TYPE_VT8237_AC97,
++    .parent        = TYPE_VIA_AC97,
++    .class_init    = vt8237_ac97_class_init,
++};
++
+ static void via_ac97_register_types(void)
+ {
+     type_register_static(&via_ac97_info);
++    type_register_static(&vt8237_ac97_info);
+     type_register_static(&via_mc97_info);
+ }
+ 
+diff --git a/hw/i386/Kconfig b/hw/i386/Kconfig
+index e27d8816e5..4438f88f3f 100644
+--- a/hw/i386/Kconfig
++++ b/hw/i386/Kconfig
+@@ -89,6 +89,24 @@ config I440FX
+     select SMBIOS_LEGACY
+     select FW_CFG_DMA
+ 
++config KT600
++    bool
++    default y
++    depends on I386
++    imply E1000_PCI
++    imply RTL8139_PCI
++    imply VMPORT
++    imply VMMOUSE
++    select PC
++    select PC_PCI
++    select PC_ACPI
++    select PCI_I440FX
++    select VT82C686
++    select DIMM
++    select SMBIOS
++    select SMBIOS_LEGACY
++    select FW_CFG_DMA
++
+ config ISAPC
+     bool
+     default y
+diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
+index 9855154349..1943ae5fde 100644
+--- a/hw/i386/acpi-build.c
++++ b/hw/i386/acpi-build.c
+@@ -47,6 +47,7 @@
+ #include "hw/acpi/vmclock.h"
+ #include "hw/acpi/erst.h"
+ #include "hw/acpi/piix4.h"
++#include "hw/isa/vt82c686.h"
+ #include "system/tpm_backend.h"
+ #include "hw/rtc/mc146818rtc_regs.h"
+ #include "migration/vmstate.h"
+@@ -200,7 +201,8 @@ static void acpi_get_pm_info(MachineState *machine, AcpiPmInfo *pm)
+ {
+     Object *piix = object_resolve_type_unambiguous(TYPE_PIIX4_PM, NULL);
+     Object *lpc = object_resolve_type_unambiguous(TYPE_ICH9_LPC_DEVICE, NULL);
+-    Object *obj = piix ? piix : lpc;
++    Object *via = object_resolve_type_unambiguous(TYPE_VIA_PM, NULL);
++    Object *obj = piix ? piix : lpc ? lpc : via;
+     QObject *o;
+     pm->cpu_hp_io_base = 0;
+     pm->pcihp_io_base = 0;
+@@ -211,7 +213,7 @@ static void acpi_get_pm_info(MachineState *machine, AcpiPmInfo *pm)
+ 
+     assert(obj);
+     init_common_fadt_data(machine, obj, &pm->fadt);
+-    if (piix) {
++    if (piix || via) {
+         /* w2k requires FADT(rev1) or it won't boot, keep PC compatible */
+         pm->fadt.rev = 1;
+         pm->cpu_hp_io_base = PIIX4_CPU_HOTPLUG_IO_BASE;
+@@ -620,6 +622,105 @@ static Aml *build_irq_status_method(void)
+     return method;
+ }
+ 
++/* VIA VT8237 PIRQ links: a zero routing value means "not routed". */
++static Aml *build_via_irq_status_method(void)
++{
++    Aml *if_ctx;
++    Aml *method = aml_method("IQST", 1, AML_NOTSERIALIZED);
++
++    if_ctx = aml_if(aml_and(aml_arg(0), aml_int(0x0F), NULL));
++    aml_append(if_ctx, aml_return(aml_int(0x0B)));
++    aml_append(method, if_ctx);
++    aml_append(method, aml_return(aml_int(0x09)));
++    return method;
++}
++
++static Aml *build_via_link_dev(const char *name, uint8_t uid, Aml *reg)
++{
++    Aml *dev;
++    Aml *crs;
++    Aml *method;
++    uint32_t irqs[] = {5, 10, 11};
++
++    dev = aml_device("%s", name);
++    aml_append(dev, aml_name_decl("_HID", aml_eisaid("PNP0C0F")));
++    aml_append(dev, aml_name_decl("_UID", aml_int(uid)));
++
++    crs = aml_resource_template();
++    aml_append(crs, aml_interrupt(AML_CONSUMER, AML_LEVEL, AML_ACTIVE_HIGH,
++                                  AML_SHARED, irqs, ARRAY_SIZE(irqs)));
++    aml_append(dev, aml_name_decl("_PRS", crs));
++
++    method = aml_method("_STA", 0, AML_NOTSERIALIZED);
++    aml_append(method, aml_return(aml_call1("IQST", reg)));
++    aml_append(dev, method);
++
++    method = aml_method("_DIS", 0, AML_NOTSERIALIZED);
++    aml_append(method, aml_store(aml_int(0), reg));
++    aml_append(dev, method);
++
++    method = aml_method("_CRS", 0, AML_NOTSERIALIZED);
++    aml_append(method, aml_return(aml_call1("IQCR", reg)));
++    aml_append(dev, method);
++
++    method = aml_method("_SRS", 1, AML_NOTSERIALIZED);
++    aml_append(method, aml_create_dword_field(aml_arg(0), aml_int(5), "PRRI"));
++    aml_append(method, aml_store(aml_name("PRRI"), reg));
++    aml_append(dev, method);
++
++    return dev;
++}
++
++/*
++ * VIA south bridges route PCI INTx to PIRQ[A-D] with the same slot based
++ * swizzle as the PIIX, but without the dedicated SCI link on slot 1.
++ */
++static Aml *build_via_prt(void)
++{
++    const int nroutes = 128;
++    Aml *rt_pkg, *method;
++    int pin;
++
++    method = aml_method("_PRT", 0, AML_NOTSERIALIZED);
++    rt_pkg = aml_package(nroutes);
++
++    for (pin = 0; pin < nroutes; pin++) {
++        Aml *pkg = aml_package(4);
++        int slot = pin >> 2;
++        static const char link_name[][5] = {"LNKD", "LNKA", "LNKB", "LNKC"};
++        int hash = (slot + pin) & 3;
++
++        aml_append(pkg, aml_int((slot << 16) | 0xFFFF));
++        aml_append(pkg, aml_int(pin & 3));
++        aml_append(pkg, aml_name("%s", link_name[hash]));
++        aml_append(pkg, aml_int(0));
++        aml_append(rt_pkg, pkg);
++    }
++
++    aml_append(method, aml_return(rt_pkg));
++
++    return method;
++}
++
++static void build_via_pci0_int(Aml *table)
++{
++    Aml *sb_scope = aml_scope("_SB");
++    Aml *pci0_scope = aml_scope("PCI0");
++
++    aml_append(pci0_scope, build_via_prt());
++    aml_append(sb_scope, pci0_scope);
++
++    aml_append(sb_scope, build_via_irq_status_method());
++    aml_append(sb_scope, build_iqcr_method(false));
++
++    aml_append(sb_scope, build_via_link_dev("LNKA", 0, aml_name("PRQ0")));
++    aml_append(sb_scope, build_via_link_dev("LNKB", 1, aml_name("PRQ1")));
++    aml_append(sb_scope, build_via_link_dev("LNKC", 2, aml_name("PRQ2")));
++    aml_append(sb_scope, build_via_link_dev("LNKD", 3, aml_name("PRQ3")));
++
++    aml_append(table, sb_scope);
++}
++
+ static void build_piix4_pci0_int(Aml *table)
+ {
+     Aml *dev;
+@@ -860,6 +961,7 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
+     Object *i440fx = object_resolve_type_unambiguous(TYPE_I440FX_PCI_HOST_BRIDGE,
+                                                      NULL);
+     Object *q35 = object_resolve_type_unambiguous(TYPE_Q35_HOST_DEVICE, NULL);
++    Object *via_isa = object_resolve_type_unambiguous(TYPE_VT8237_ISA, NULL);
+     CrsRangeEntry *entry;
+     Aml *dsdt, *sb_scope, *scope, *dev, *method, *field, *pkg, *crs;
+     CrsRangeSet crs_range_set;
+@@ -898,7 +1000,11 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
+         if (pm->pcihp_bridge_en || pm->pcihp_root_en) {
+             build_acpi_pci_hotplug(dsdt, AML_SYSTEM_IO, pm->pcihp_io_base);
+         }
+-        build_piix4_pci0_int(dsdt);
++        if (via_isa) {
++            build_via_pci0_int(dsdt);
++        } else {
++            build_piix4_pci0_int(dsdt);
++        }
+     } else if (q35) {
+         sb_scope = aml_scope("_SB");
+         dev = aml_device("PCI0");
+diff --git a/hw/i386/kt600.c b/hw/i386/kt600.c
+new file mode 100644
+index 0000000000..a9793157fd
+--- /dev/null
++++ b/hw/i386/kt600.c
+@@ -0,0 +1,315 @@
++/*
++ * MoeRain C-KT600L: VIA KT600 north bridge + VT8237 south bridge,
++ * Socket A / AMD Athlon motherboard.
++ *
++ * Local fork, not intended for upstream.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License as published by
++ * the Free Software Foundation; either version 2 of the License, or
++ * (at your option) any later version.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License along
++ * with this program; if not, see <http://www.gnu.org/licenses/>.
++ */
++
++#include "qemu/osdep.h"
++#include CONFIG_DEVICES
++#include "qemu/units.h"
++#include "qapi/error.h"
++#include "qapi/qapi-type-infos-common.h"
++#include "qom/object.h"
++#include "hw/core/boards.h"
++#include "hw/i386/x86.h"
++#include "target/i386/cpu-qom.h"
++#include "hw/i386/pc.h"
++#include "hw/pci-host/i440fx.h"
++#include "hw/pci/pci.h"
++#include "hw/pci/pci_ids.h"
++#include "hw/isa/isa.h"
++#include "hw/isa/vt82c686.h"
++#include "hw/ide/pci.h"
++#include "hw/core/irq.h"
++#include "hw/core/sysbus.h"
++#include "hw/i386/kvm/clock.h"
++#include "system/kvm.h"
++#include "system/tcg.h"
++#include "system/reset.h"
++#include "system/system.h"
++#include "system/memory.h"
++#include "qemu/error-report.h"
++
++/*
++ * On real KT600/VT8237 boards the south bridge sits at 00:11.0 and its
++ * functions occupy 00:11.1 .. 00:11.6.
++ */
++#define KT600_SOUTH_BRIDGE_DEVFN PCI_DEVFN(0x11, 0)
++
++/*
++ * ISA IRQs the VT8237 routes PIRQ[A-D] to by default.  These match the
++ * values SeaBIOS programs into a PIIX4 (pci_irqs[] in src/fw/pciinit.c).
++ * The routing registers are reset to "disabled" by the hardware, so
++ * firmware is expected to program them; we provide the same defaults the
++ * guest would get from a PC BIOS to keep PCI interrupts working even with
++ * firmware that does not know about VIA south bridges.
++ */
++#define KT600_PIRQA_IRQ 10
++#define KT600_PIRQB_IRQ 10
++#define KT600_PIRQC_IRQ 11
++#define KT600_PIRQD_IRQ 11
++
++/* PCI INTx line -> PIRQ input of the south bridge */
++static int kt600_pci_slot_get_pirq(PCIDevice *pci_dev, int pci_intx)
++{
++    int slot_addend = PCI_SLOT(pci_dev->devfn) - 1;
++
++    return (pci_intx + slot_addend) & 3;
++}
++
++static void kt600_pci_set_irq(void *opaque, int pirq, int level)
++{
++    qemu_set_irq(qdev_get_gpio_in_named(DEVICE(opaque), "pirq", pirq), level);
++}
++
++/*
++ * The south bridge configuration registers that the firmware is supposed
++ * to set up reset to their "disabled" values.  A real PC BIOS programs
++ * them during POST; do the same on every machine reset so that the board
++ * works with firmware that does not know about VIA south bridges.
++ *
++ * This has to run after the generic device reset (which is why it is
++ * registered from a machine-init-done notifier).
++ */
++typedef struct KT600FirmwareDefaults {
++    Notifier notifier;
++    PCIDevice *via;
++    PCIDevice *ide;
++} KT600FirmwareDefaults;
++
++static void kt600_firmware_defaults_reset(void *opaque)
++{
++    KT600FirmwareDefaults *d = opaque;
++
++    /* PIRQ[A-D] -> ISA IRQ 10, 10, 11, 11 (same as a PC BIOS) */
++    d->via->config[0x55] = KT600_PIRQA_IRQ << 4;
++    d->via->config[0x56] = (KT600_PIRQC_IRQ << 4) | KT600_PIRQB_IRQ;
++    d->via->config[0x57] = KT600_PIRQD_IRQ << 4;
++
++    /* IDE chip enable: both channels on */
++    d->ide->config[0x40] |= 0x03;
++}
++
++static void kt600_machine_done(Notifier *notifier, void *data)
++{
++    KT600FirmwareDefaults *d =
++        container_of(notifier, KT600FirmwareDefaults, notifier);
++
++    qemu_register_reset(kt600_firmware_defaults_reset, d);
++}
++
++static void kt600_init(MachineState *machine)
++{
++    PCMachineState *pcms = PC_MACHINE(machine);
++    PCMachineClass *pcmc = PC_MACHINE_GET_CLASS(pcms);
++    X86MachineState *x86ms = X86_MACHINE(machine);
++    MemoryRegion *system_memory = get_system_memory();
++    MemoryRegion *system_io = get_system_io();
++    MemoryRegion *ram_memory = machine->ram;
++    MemoryRegion *pci_memory;
++    Object *phb;
++    ISABus *isa_bus;
++    PCIDevice *via_pci;
++    PCIDevice *ide;
++    PCIDevice *sata;
++    PCIDevice *ehci;
++    BusState *usbbus;
++    DeviceState *via;
++    GSIState *gsi_state;
++    uint64_t hole64_size;
++    ram_addr_t lowmem;
++    size_t i;
++
++    assert(pcmc->pci_enabled);
++
++    /*
++     * Split RAM the same way the i440fx machines do: a chunk below 4G
++     * (up to max-ram-below-4g, gigabyte aligned) and the rest above.
++     */
++    if (!pcms->max_ram_below_4g) {
++        pcms->max_ram_below_4g = 0xe0000000; /* default: 3.5G */
++    }
++    lowmem = pcms->max_ram_below_4g;
++    if (machine->ram_size >= pcms->max_ram_below_4g && pcmc->gigabyte_align) {
++        if (lowmem > 0xc0000000) {
++            lowmem = 0xc0000000;
++        }
++        if (lowmem & (1 * GiB - 1)) {
++            warn_report("Large machine and max_ram_below_4g "
++                        "(%" PRIu64 ") not a multiple of 1G; "
++                        "possible bad performance.",
++                        pcms->max_ram_below_4g);
++        }
++    }
++
++    if (machine->ram_size >= lowmem) {
++        x86ms->above_4g_mem_size = machine->ram_size - lowmem;
++        x86ms->below_4g_mem_size = lowmem;
++    } else {
++        x86ms->above_4g_mem_size = 0;
++        x86ms->below_4g_mem_size = machine->ram_size;
++    }
++
++    x86_cpus_init(x86ms, pcmc->default_cpu_version);
++
++    if (kvm_enabled()) {
++        kvmclock_create(pcmc->kvmclock_create_always);
++    }
++
++    /*
++     * Stage 1 uses the i440fx host bridge for the memory controller and
++     * PAM registers; only the south bridge is VIA.  A real KT600 north
++     * bridge model replaces this later.
++     */
++    pci_memory = g_new(MemoryRegion, 1);
++    memory_region_init(pci_memory, NULL, "pci", UINT64_MAX);
++
++    phb = OBJECT(qdev_new(TYPE_I440FX_PCI_HOST_BRIDGE));
++    object_property_add_child(OBJECT(machine), "i440fx", phb);
++    object_property_set_link(phb, PCI_HOST_PROP_RAM_MEM,
++                             OBJECT(ram_memory), &error_fatal);
++    object_property_set_link(phb, PCI_HOST_PROP_PCI_MEM,
++                             OBJECT(pci_memory), &error_fatal);
++    object_property_set_link(phb, PCI_HOST_PROP_SYSTEM_MEM,
++                             OBJECT(system_memory), &error_fatal);
++    object_property_set_link(phb, PCI_HOST_PROP_IO_MEM,
++                             OBJECT(system_io), &error_fatal);
++    object_property_set_uint(phb, PCI_HOST_BELOW_4G_MEM_SIZE,
++                             x86ms->below_4g_mem_size, &error_fatal);
++    object_property_set_uint(phb, PCI_HOST_ABOVE_4G_MEM_SIZE,
++                             x86ms->above_4g_mem_size, &error_fatal);
++    object_property_set_str(phb, I440FX_HOST_PROP_PCI_TYPE,
++                            TYPE_KT600_PCI_HOST_BRIDGE, &error_fatal);
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(phb), &error_fatal);
++
++    pcms->pcibus = PCI_BUS(qdev_get_child_bus(DEVICE(phb), "pci.0"));
++    pci_bus_map_irqs(pcms->pcibus, kt600_pci_slot_get_pirq);
++
++    hole64_size = object_property_get_uint(phb,
++                                           PCI_HOST_PROP_PCI_HOLE64_SIZE,
++                                           &error_abort);
++
++    pc_memory_init(pcms, system_memory, pci_memory, hole64_size);
++
++    gsi_state = pc_gsi_create(&x86ms->gsi, true);
++
++    /*
++     * VT8237 USB 2.0 (EHCI) at 00:10.3.  Its six ports are shared with
++     * the three USB 1.1 controllers, which are created by the south
++     * bridge below and must know the EHCI bus.
++     */
++    ehci = pci_new(PCI_DEVFN(0x10, 3), TYPE_VT8237_EHCI);
++    DEVICE(ehci)->id = g_strdup("usb2");
++    pci_realize_and_unref(ehci, pcms->pcibus, &error_fatal);
++    usbbus = QLIST_FIRST(&ehci->qdev.child_bus);
++
++    /* VT8237 style south bridge at 00:11.0 */
++    via_pci = pci_new_multifunction(KT600_SOUTH_BRIDGE_DEVFN,
++                                    TYPE_VT8237_ISA);
++    if (!via_pci) {
++        error_report("unable to create VIA south bridge");
++        exit(1);
++    }
++    /* The machine provides the 8259 pair, like the PIIX machines do */
++    object_property_set_bool(OBJECT(via_pci), "has-pic", false, &error_fatal);
++    /*
++     * Let pc_basic_device_init() create the PIT so that IRQ0 and the
++     * PC speaker port (0x61, used by the PM timer rate check) exist.
++     */
++    object_property_set_bool(OBJECT(via_pci), "has-pit", false, &error_fatal);
++    /* Wire the three UHCIs up as companions of the EHCI controller */
++    object_property_set_str(OBJECT(via_pci), "uhci-masterbus", usbbus->name,
++                            &error_fatal);
++    via = DEVICE(via_pci);
++
++    /*
++     * ISA IRQs go out through the bridge's "isa-irqs" GPIOs into the
++     * machine GSI array, i.e. to both the 8259 pair and the IOAPIC.
++     * This must happen before realize so that the PIT, DMA and RTC
++     * created by the bridge capture the connected lines.
++     */
++    for (i = 0; i < ISA_NUM_IRQS; i++) {
++        qdev_connect_gpio_out_named(via, "isa-irqs", i, x86ms->gsi[i]);
++    }
++    pci_realize_and_unref(via_pci, pcms->pcibus, &error_fatal);
++
++    /* PCI INTx are routed through the south bridge PIRQ inputs */
++    pci_bus_irqs(pcms->pcibus, kt600_pci_set_irq, via, PCI_NUM_PINS);
++
++    /* VT8237 SATA (VT6420) at 00:0f.0 */
++    sata = pci_new(PCI_DEVFN(0x0f, 0), TYPE_VT6420_SATA);
++    DEVICE(sata)->id = g_strdup("sata");
++    pci_realize_and_unref(sata, pcms->pcibus, &error_fatal);
++
++    /*
++     * These south bridge registers reset to "disabled" and are normally
++     * programmed by the firmware during POST.  Our PC BIOS does not know
++     * VIA south bridges yet, so apply PC-style defaults both now and on
++     * every reset.
++     */
++    ide = PCI_DEVICE(object_resolve_path_component(OBJECT(via), "ide"));
++    assert(ide);
++
++    KT600FirmwareDefaults *fw = g_new0(KT600FirmwareDefaults, 1);
++    fw->notifier.notify = kt600_machine_done;
++    fw->via = via_pci;
++    fw->ide = ide;
++    kt600_firmware_defaults_reset(fw);
++    qemu_add_machine_init_done_notifier(&fw->notifier);
++
++    isa_bus = ISA_BUS(qdev_get_child_bus(via, "isa.0"));
++    x86ms->rtc = ISA_DEVICE(object_resolve_path_component(OBJECT(via), "rtc"));
++    assert(x86ms->rtc);
++
++    pc_i8259_create(isa_bus, gsi_state->i8259_irq);
++    ioapic_init_gsi(gsi_state, phb);
++
++    pci_ide_create_devs(ide);
++    pcms->idebus[0] = qdev_get_child_bus(DEVICE(ide), "ide.0");
++    pcms->idebus[1] = qdev_get_child_bus(DEVICE(ide), "ide.1");
++
++    if (tcg_enabled()) {
++        x86_register_ferr_irq(x86ms->gsi[13]);
++    }
++
++    pc_vga_init(isa_bus, pcms->pcibus);
++
++    pc_basic_device_init(pcms, isa_bus, x86ms->gsi, x86ms->rtc,
++                         !MACHINE_CLASS(pcmc)->no_floppy, 0x4);
++
++    pc_nic_init(pcmc, isa_bus, pcms->pcibus);
++}
++
++static void kt600_machine_options(MachineClass *m)
++{
++    PCMachineClass *pcmc = PC_MACHINE_CLASS(m);
++
++    pcmc->pci_root_uid = 0;
++    pcmc->default_cpu_version = 1;
++    /* Socket A: default to an Athlon XP 2500+ (Barton) */
++    m->default_cpu_type = X86_CPU_TYPE_NAME("athlon-xp");
++
++    m->family = "kt600";
++    m->desc = "MoeRain C-KT600L (VIA KT600 + VT8237)";
++    m->default_machine_opts = "firmware=bios-256k.bin";
++    m->default_display = "std";
++    m->default_nic = "rtl8139";
++    m->no_floppy = !module_object_class_by_name("isa-fdc");
++    m->no_parallel = !module_object_class_by_name("isa-parallel");
++}
++
++DEFINE_PC_MACHINE(kt600, "kt600", kt600_init, kt600_machine_options);
+diff --git a/hw/i386/meson.build b/hw/i386/meson.build
+index 6bb73b8731..4de152069e 100644
+--- a/hw/i386/meson.build
++++ b/hw/i386/meson.build
+@@ -15,6 +15,7 @@ i386_ss.add(when: 'CONFIG_X86_IOMMU', if_true: files('x86-iommu.c'),
+ i386_ss.add(when: 'CONFIG_AMD_IOMMU', if_true: files('amd_iommu.c'),
+                                       if_false: files('amd_iommu-stub.c'))
+ i386_ss.add(when: 'CONFIG_I440FX', if_true: files('pc_piix.c'))
++i386_ss.add(when: 'CONFIG_KT600', if_true: files('kt600.c'))
+ i386_ss.add(when: 'CONFIG_ISAPC', if_true: files('isapc.c'))
+ i386_ss.add(when: 'CONFIG_MICROVM', if_true: files('x86-common.c', 'microvm.c', 'acpi-microvm.c', 'microvm-dt.c'))
+ i386_ss.add(when: 'CONFIG_NITRO_ENCLAVE', if_true: files('nitro_enclave.c'))
+diff --git a/hw/ide/via.c b/hw/ide/via.c
+index 6c0610ff41..4fe7359190 100644
+--- a/hw/ide/via.c
++++ b/hw/ide/via.c
+@@ -272,9 +272,187 @@ static const TypeInfo via_ide_info = {
+     .class_init    = via_ide_class_init,
+ };
+ 
++/*
++ * VIA VT6420 SATA controller, the SATA part of the VT8237 south bridge.
++ *
++ * It is a two-port SATA controller built on the standard PCI IDE/BMDMA
++ * register layout, plus a memory BAR (BAR 5) holding the per-port SATA
++ * control/status registers.  This is exactly the interface the Linux
++ * sata_via driver (vt6420) expects.
++ */
++typedef struct ViaSATAState {
++    PCIIDEState parent_obj;
++    MemoryRegion scr_bar;
++    uint32_t scr_control[2];
++} ViaSATAState;
++
++#define VIA_SATA_SCR_PORT_SIZE 128
++#define VIA_SATA_SCR_STATUS    0
++#define VIA_SATA_SCR_ERROR     1
++#define VIA_SATA_SCR_CONTROL   2
++
++static bool via_sata_link_up(ViaSATAState *s, int port)
++{
++    PCIIDEState *d = &s->parent_obj;
++
++    return d->bus[port].master != NULL || d->bus[port].slave != NULL;
++}
++
++static uint64_t via_sata_scr_read(void *opaque, hwaddr addr, unsigned size)
++{
++    ViaSATAState *s = opaque;
++    int port = addr / VIA_SATA_SCR_PORT_SIZE;
++    int reg = (addr % VIA_SATA_SCR_PORT_SIZE) / 4;
++
++    if (port > 1 || reg > 2) {
++        return 0;
++    }
++
++    switch (reg) {
++    case VIA_SATA_SCR_STATUS:
++        /* DET=3 (device present and phy ready), SPD=1, IPM=1 */
++        return via_sata_link_up(s, port) ? 0x113 : 0;
++    case VIA_SATA_SCR_CONTROL:
++        return s->scr_control[port];
++    default:
++        return 0;
++    }
++}
++
++static void via_sata_scr_write(void *opaque, hwaddr addr,
++                               uint64_t val, unsigned size)
++{
++    ViaSATAState *s = opaque;
++    int port = addr / VIA_SATA_SCR_PORT_SIZE;
++    int reg = (addr % VIA_SATA_SCR_PORT_SIZE) / 4;
++
++    if (port > 1) {
++        return;
++    }
++
++    if (reg == VIA_SATA_SCR_CONTROL) {
++        s->scr_control[port] = val;
++    }
++}
++
++static const MemoryRegionOps via_sata_scr_ops = {
++    .read = via_sata_scr_read,
++    .write = via_sata_scr_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 4,
++        .max_access_size = 4,
++    },
++};
++
++static void via_sata_reset(DeviceState *dev)
++{
++    PCIIDEState *d = PCI_IDE(dev);
++    PCIDevice *pd = PCI_DEVICE(dev);
++    uint8_t *pci_conf = pd->config;
++    int i;
++
++    for (i = 0; i < ARRAY_SIZE(d->bus); i++) {
++        ide_bus_reset(&d->bus[i], IDE_RESET_HARDWARE);
++    }
++
++    /* Native-mode SATA controller: BARs 0-5 are used directly. */
++    pci_config_set_prog_interface(pci_conf, 0x00);
++    pci_config_set_interrupt_pin(pci_conf, 1);
++    pci_set_word(pci_conf + PCI_COMMAND,
++                 PCI_COMMAND_IO | PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER);
++    pci_set_word(pci_conf + PCI_STATUS, PCI_STATUS_DEVSEL_MEDIUM);
++
++    /* IDE timing registers, as programmed by a PC BIOS. */
++    pci_set_long(pci_conf + 0x50, 0xa8a8a8a8);
++    pci_set_long(pci_conf + 0x54, 0x00000004);
++}
++
++static void via_sata_realize(PCIDevice *dev, Error **errp)
++{
++    PCIIDEState *d = PCI_IDE(dev);
++    ViaSATAState *s = container_of(d, ViaSATAState, parent_obj);
++    DeviceState *ds = DEVICE(dev);
++    int i;
++
++    pci_config_set_interrupt_pin(dev->config, 1);
++
++    memory_region_init_io(&d->data_bar[0], OBJECT(d), &pci_ide_data_le_ops,
++                          &d->bus[0], "vt6420-sata0-data", 8);
++    pci_register_bar(dev, 0, PCI_BASE_ADDRESS_SPACE_IO, &d->data_bar[0]);
++
++    memory_region_init_io(&d->cmd_bar[0], OBJECT(d), &pci_ide_cmd_le_ops,
++                          &d->bus[0], "vt6420-sata0-cmd", 4);
++    pci_register_bar(dev, 1, PCI_BASE_ADDRESS_SPACE_IO, &d->cmd_bar[0]);
++
++    memory_region_init_io(&d->data_bar[1], OBJECT(d), &pci_ide_data_le_ops,
++                          &d->bus[1], "vt6420-sata1-data", 8);
++    pci_register_bar(dev, 2, PCI_BASE_ADDRESS_SPACE_IO, &d->data_bar[1]);
++
++    memory_region_init_io(&d->cmd_bar[1], OBJECT(d), &pci_ide_cmd_le_ops,
++                          &d->bus[1], "vt6420-sata1-cmd", 4);
++    pci_register_bar(dev, 3, PCI_BASE_ADDRESS_SPACE_IO, &d->cmd_bar[1]);
++
++    bmdma_setup_bar(d);
++    pci_register_bar(dev, 4, PCI_BASE_ADDRESS_SPACE_IO, &d->bmdma_bar);
++
++    memory_region_init_io(&s->scr_bar, OBJECT(d), &via_sata_scr_ops, s,
++                          "vt6420-sata-scr", 2 * VIA_SATA_SCR_PORT_SIZE);
++    pci_register_bar(dev, 5, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->scr_bar);
++
++    for (i = 0; i < ARRAY_SIZE(d->bus); i++) {
++        ide_bus_init(&d->bus[i], sizeof(d->bus[i]), ds, i, 1);
++        /*
++         * Both ports share one PCI interrupt.  Allocate one IRQ per port
++         * so that the PCI bus IRQ accounting ORs the two levels.
++         */
++        ide_bus_init_output_irq(&d->bus[i], pci_allocate_irq(dev));
++        bmdma_init(&d->bus[i], &d->bmdma[i], d);
++        ide_bus_register_restart_cb(&d->bus[i]);
++    }
++}
++
++static void via_sata_exitfn(PCIDevice *dev)
++{
++    PCIIDEState *d = PCI_IDE(dev);
++    unsigned i;
++
++    for (i = 0; i < ARRAY_SIZE(d->bmdma); ++i) {
++        memory_region_del_subregion(&d->bmdma_bar, &d->bmdma[i].extra_io);
++        memory_region_del_subregion(&d->bmdma_bar, &d->bmdma[i].addr_ioport);
++    }
++}
++
++static void via_sata_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++
++    device_class_set_legacy_reset(dc, via_sata_reset);
++    dc->vmsd = &vmstate_ide_pci;
++    /* Reason: part of the VT8237 southbridge, needs to be wired up */
++    dc->user_creatable = false;
++    set_bit(DEVICE_CATEGORY_STORAGE, dc->categories);
++
++    k->realize = via_sata_realize;
++    k->exit = via_sata_exitfn;
++    k->vendor_id = PCI_VENDOR_ID_VIA;
++    k->device_id = PCI_DEVICE_ID_VIA_8237_SATA;
++    k->revision = 0x80;
++    k->class_id = PCI_CLASS_STORAGE_RAID;
++}
++
++static const TypeInfo via_sata_info = {
++    .name          = TYPE_VT6420_SATA,
++    .parent        = TYPE_PCI_IDE,
++    .instance_size = sizeof(ViaSATAState),
++    .class_init    = via_sata_class_init,
++};
++
+ static void via_ide_register_types(void)
+ {
+     type_register_static(&via_ide_info);
++    type_register_static(&via_sata_info);
+ }
+ 
+ type_init(via_ide_register_types)
+diff --git a/hw/isa/vt82c686.c b/hw/isa/vt82c686.c
+index 99be41d0ad..0db17f1fda 100644
+--- a/hw/isa/vt82c686.c
++++ b/hw/isa/vt82c686.c
+@@ -32,6 +32,8 @@
+ #include "migration/vmstate.h"
+ #include "hw/isa/apm.h"
+ #include "hw/acpi/acpi.h"
++#include "hw/acpi/acpi_aml_interface.h"
++#include "hw/acpi/aml-build.h"
+ #include "hw/i2c/pm_smbus.h"
+ #include "qapi/error.h"
+ #include "qemu/log.h"
+@@ -40,7 +42,6 @@
+ #include "qemu/timer.h"
+ #include "trace.h"
+ 
+-#define TYPE_VIA_PM "via-pm"
+ OBJECT_DECLARE_SIMPLE_TYPE(ViaPMState, VIA_PM)
+ 
+ struct ViaPMState {
+@@ -49,12 +50,22 @@ struct ViaPMState {
+     ACPIREGS ar;
+     APMState apm;
+     PMSMBus smb;
++    qemu_irq sci_irq;
++    uint32_t pm_io_base;
++    uint16_t sci_int;
++    uint32_t gpe0_blk;
++    uint32_t gpe0_blk_len;
++    uint8_t acpi_enable_cmd;
++    uint8_t acpi_disable_cmd;
++    bool default_pm_base;
++    bool acpi_always_on;
+ };
+ 
+ static void pm_io_space_update(ViaPMState *s)
+ {
+     uint32_t pmbase = pci_get_long(s->dev.config + 0x48) & 0xff80UL;
+ 
++    s->pm_io_base = pmbase;
+     memory_region_transaction_begin();
+     memory_region_set_address(&s->io, pmbase);
+     memory_region_set_enabled(&s->io, s->dev.config[0x41] & BIT(7));
+@@ -151,6 +162,7 @@ static void pm_update_sci(ViaPMState *s)
+                    ACPI_BITMASK_POWER_BUTTON_ENABLE |
+                    ACPI_BITMASK_GLOBAL_LOCK_ENABLE |
+                    ACPI_BITMASK_TIMER_ENABLE)) != 0);
++    qemu_set_irq(s->sci_irq, sci_level);
+     if (pci_get_byte(s->dev.config + PCI_INTERRUPT_PIN)) {
+         /*
+          * FIXME:
+@@ -181,7 +193,13 @@ static void via_pm_reset(DeviceState *d)
+     memset(s->dev.config + PCI_CONFIG_HEADER_SIZE, 0,
+            PCI_CONFIG_SPACE_SIZE - PCI_CONFIG_HEADER_SIZE);
+     /* Power Management IO base */
+-    pci_set_long(s->dev.config + 0x48, 1);
++    if (s->default_pm_base) {
++        /* Legacy VIA PM base as programmed by a PC BIOS */
++        pci_set_long(s->dev.config + 0x48, 0x4000 | 1);
++        s->dev.config[0x41] |= 0x80;
++    } else {
++        pci_set_long(s->dev.config + 0x48, 1);
++    }
+     /* SMBus IO base */
+     pci_set_long(s->dev.config + 0x90, 1);
+ 
+@@ -200,6 +218,7 @@ static void via_pm_realize(PCIDevice *dev, Error **errp)
+ 
+     pci_set_word(dev->config + PCI_STATUS, PCI_STATUS_FAST_BACK |
+                  PCI_STATUS_DEVSEL_MEDIUM);
++    qdev_init_gpio_out(DEVICE(dev), &s->sci_irq, 1);
+ 
+     pm_smbus_init(DEVICE(s), &s->smb, false);
+     memory_region_add_subregion(pci_address_space_io(dev), 0, &s->smb.io);
+@@ -213,9 +232,37 @@ static void via_pm_realize(PCIDevice *dev, Error **errp)
+ 
+     acpi_pm_tmr_init(&s->ar, pm_tmr_timer, &s->io);
+     acpi_pm1_evt_init(&s->ar, pm_tmr_timer, &s->io);
+-    acpi_pm1_cnt_init(&s->ar, &s->io, false, false, 2, false);
++    acpi_pm1_cnt_init(&s->ar, &s->io, false, false, 2, s->acpi_always_on);
++
++    /*
++     * Properties consumed by the ACPI table builder.  VIA south bridges
++     * route SCI to ISA IRQ 9 and do not implement a GPE0 block in this
++     * model.
++     */
++    s->sci_int = 9;
++    s->gpe0_blk = 0;
++    s->gpe0_blk_len = 0;
++    s->acpi_enable_cmd = 0xf1;   /* ACPI_ENABLE */
++    s->acpi_disable_cmd = 0xf0;  /* ACPI_DISABLE */
++    object_property_add_uint32_ptr(OBJECT(s), ACPI_PM_PROP_PM_IO_BASE,
++                                   &s->pm_io_base, OBJ_PROP_FLAG_READ);
++    object_property_add_uint16_ptr(OBJECT(s), ACPI_PM_PROP_SCI_INT,
++                                   &s->sci_int, OBJ_PROP_FLAG_READ);
++    object_property_add_uint32_ptr(OBJECT(s), ACPI_PM_PROP_GPE0_BLK,
++                                   &s->gpe0_blk, OBJ_PROP_FLAG_READ);
++    object_property_add_uint32_ptr(OBJECT(s), ACPI_PM_PROP_GPE0_BLK_LEN,
++                                   &s->gpe0_blk_len, OBJ_PROP_FLAG_READ);
++    object_property_add_uint8_ptr(OBJECT(s), ACPI_PM_PROP_ACPI_ENABLE_CMD,
++                                  &s->acpi_enable_cmd, OBJ_PROP_FLAG_READ);
++    object_property_add_uint8_ptr(OBJECT(s), ACPI_PM_PROP_ACPI_DISABLE_CMD,
++                                  &s->acpi_disable_cmd, OBJ_PROP_FLAG_READ);
+ }
+ 
++static const Property via_pm_properties[] = {
++    DEFINE_PROP_BOOL("default-pm-base", ViaPMState, default_pm_base, false),
++    DEFINE_PROP_BOOL("acpi-always-on", ViaPMState, acpi_always_on, false),
++};
++
+ typedef struct via_pm_init_info {
+     uint16_t device_id;
+ } ViaPMInitInfo;
+@@ -232,6 +279,7 @@ static void via_pm_class_init(ObjectClass *klass, const void *data)
+     k->device_id = info->device_id;
+     k->class_id = PCI_CLASS_BRIDGE_OTHER;
+     k->revision = 0x40;
++    device_class_set_props(dc, via_pm_properties);
+     device_class_set_legacy_reset(dc, via_pm_reset);
+     /* Reason: part of VIA south bridge, does not exist stand alone */
+     dc->user_creatable = false;
+@@ -593,14 +641,31 @@ OBJECT_DECLARE_SIMPLE_TYPE(ViaISAState, VIA_ISA)
+ struct ViaISAState {
+     PCIDevice dev;
+ 
++    /* Integrated Super I/O is optional (VT8237 has none) */
++    bool has_superio;
++
++    /*
++     * When the machine provides its own PIC (x86 PC style), the bridge's
++     * ISA IRQ lines are exposed as "isa-irqs" outputs instead of being
++     * wired to an internal 8259.
++     */
++    bool has_pic;
++    /* Integrated PIT; PC machines let pc_basic_device_init() create it */
++    bool has_pit;
++    /* Optional USB 2.0 companion wiring for the integrated UHCIs */
++    char *uhci_masterbus;
++    uint32_t uhci_firstport;
++
+     IRQState i8259_irq;
+     qemu_irq cpu_intr;
+-    qemu_irq *isa_irqs_in;
++    qemu_irq isa_irqs_in[ISA_NUM_IRQS];
+     uint16_t irq_state[ISA_NUM_IRQS];
+     ViaSuperIOState via_sio;
+     MC146818RtcState rtc;
+     PCIIDEState ide;
+-    UHCIState uhci[2];
++    UHCIState uhci[3];
++    int uhci_count;
++    int usb_devfn_offset;
+     ViaPMState pm;
+     ViaAC97State ac97;
+     PCIDevice mc97;
+@@ -620,19 +685,42 @@ static void via_isa_init(Object *obj)
+ {
+     ViaISAState *s = VIA_ISA(obj);
+ 
++    /*
++     * Must exist before realize so that the board can wire them up before
++     * the ISA devices (PIT, RTC) created during realize capture the lines.
++     */
++    qdev_init_gpio_out_named(DEVICE(obj), s->isa_irqs_in, "isa-irqs",
++                             ISA_NUM_IRQS);
+     object_initialize_child(obj, "rtc", &s->rtc, TYPE_MC146818_RTC);
+     object_initialize_child(obj, "ide", &s->ide, TYPE_VIA_IDE);
+-    object_initialize_child(obj, "uhci1", &s->uhci[0], TYPE_VT82C686B_USB_UHCI);
+-    object_initialize_child(obj, "uhci2", &s->uhci[1], TYPE_VT82C686B_USB_UHCI);
+-    object_initialize_child(obj, "ac97", &s->ac97, TYPE_VIA_AC97);
+     object_initialize_child(obj, "mc97", &s->mc97, TYPE_VIA_MC97);
+ }
+ 
++static const Property via_isa_properties[] = {
++    /*
++     * Set to false when the machine provides its own 8259 pair (x86 PC
++     * machines do); the bridge then only routes its ISA IRQ lines out
++     * through the "isa-irqs" GPIOs.
++     */
++    DEFINE_PROP_BOOL("has-pic", ViaISAState, has_pic, true),
++    DEFINE_PROP_BOOL("has-pit", ViaISAState, has_pit, true),
++    DEFINE_PROP_STRING("uhci-masterbus", ViaISAState, uhci_masterbus),
++    DEFINE_PROP_UINT32("uhci-firstport", ViaISAState, uhci_firstport, 0),
++};
++
++static void via_isa_class_init(ObjectClass *oc, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(oc);
++
++    device_class_set_props(dc, via_isa_properties);
++}
++
+ static const TypeInfo via_isa_info = {
+     .name          = TYPE_VIA_ISA,
+     .parent        = TYPE_PCI_DEVICE,
+     .instance_size = sizeof(ViaISAState),
+     .instance_init = via_isa_init,
++    .class_init    = via_isa_class_init,
+     .abstract      = true,
+     .interfaces    = (const InterfaceInfo[]) {
+         { INTERFACE_CONVENTIONAL_PCI_DEVICE },
+@@ -730,9 +818,18 @@ static void via_isa_realize(PCIDevice *d, Error **errp)
+         return;
+     }
+ 
+-    s->isa_irqs_in = i8259_init(isa_bus, &s->i8259_irq);
++    if (s->has_pic) {
++        qemu_irq *i8259 = i8259_init(isa_bus, &s->i8259_irq);
++
++        for (i = 0; i < ISA_NUM_IRQS; i++) {
++            s->isa_irqs_in[i] = i8259[i];
++        }
++        g_free(i8259);
++    }
+     isa_bus_register_input_irqs(isa_bus, s->isa_irqs_in);
+-    i8254_pit_init(isa_bus, 0x40, 0, NULL);
++    if (s->has_pit) {
++        i8254_pit_init(isa_bus, 0x40, 0, NULL);
++    }
+     i8257_dma_init(OBJECT(d), isa_bus, 0);
+ 
+     /* RTC */
+@@ -749,7 +846,8 @@ static void via_isa_realize(PCIDevice *d, Error **errp)
+     }
+ 
+     /* Super I/O */
+-    if (!qdev_realize(DEVICE(&s->via_sio), BUS(isa_bus), errp)) {
++    if (s->has_superio &&
++        !qdev_realize(DEVICE(&s->via_sio), BUS(isa_bus), errp)) {
+         return;
+     }
+ 
+@@ -764,8 +862,24 @@ static void via_isa_realize(PCIDevice *d, Error **errp)
+     }
+ 
+     /* Functions 2-3: USB Ports */
+-    for (i = 0; i < ARRAY_SIZE(s->uhci); i++) {
+-        qdev_prop_set_int32(DEVICE(&s->uhci[i]), "addr", d->devfn + 2 + i);
++    if (s->uhci_count > 1 && s->usb_devfn_offset < 0) {
++        /*
++         * On VT8237 the USB controllers are the only functions of their
++         * PCI slot (00:10.x), so the first one has to declare itself as
++         * multifunction.
++         */
++        qdev_prop_set_bit(DEVICE(&s->uhci[0]), "multifunction", true);
++    }
++    for (i = 0; i < s->uhci_count; i++) {
++        qdev_prop_set_int32(DEVICE(&s->uhci[i]), "addr",
++                            d->devfn + s->usb_devfn_offset + i);
++        if (s->uhci_masterbus) {
++            /* USB 1.1 ports are companions of the EHCI controller */
++            qdev_prop_set_string(DEVICE(&s->uhci[i]), "masterbus",
++                                 s->uhci_masterbus);
++            qdev_prop_set_uint32(DEVICE(&s->uhci[i]), "firstport",
++                                 s->uhci_firstport + i * UHCI_PORTS);
++        }
+         if (!qdev_realize(DEVICE(&s->uhci[i]), BUS(pci_bus), errp)) {
+             return;
+         }
+@@ -776,6 +890,8 @@ static void via_isa_realize(PCIDevice *d, Error **errp)
+     if (!qdev_realize(DEVICE(&s->pm), BUS(pci_bus), errp)) {
+         return;
+     }
++    /* SCI is hardwired to ISA IRQ 9 on PC style boards */
++    qdev_connect_gpio_out(DEVICE(&s->pm), 0, s->isa_irqs_in[9]);
+ 
+     /* Function 5: AC97 Audio */
+     qdev_prop_set_int32(DEVICE(&s->ac97), "addr", d->devfn + 5);
+@@ -799,7 +915,7 @@ static void vt82c686b_write_config(PCIDevice *d, uint32_t addr,
+ 
+     trace_via_isa_write(addr, val, len);
+     pci_default_write_config(d, addr, val, len);
+-    if (addr == 0x85) {
++    if (addr == 0x85 && s->has_superio) {
+         /* BIT(1): enable or disable superio config io ports */
+         via_superio_io_enable(&s->via_sio, val & BIT(1));
+     }
+@@ -829,8 +945,14 @@ static void vt82c686b_init(Object *obj)
+ {
+     ViaISAState *s = VIA_ISA(obj);
+ 
++    s->has_superio = true;
++    s->uhci_count = 2;
++    s->usb_devfn_offset = 2;
+     object_initialize_child(obj, "sio", &s->via_sio, TYPE_VT82C686B_SUPERIO);
+     object_initialize_child(obj, "pm", &s->pm, TYPE_VT82C686B_PM);
++    object_initialize_child(obj, "uhci1", &s->uhci[0], TYPE_VT82C686B_USB_UHCI);
++    object_initialize_child(obj, "uhci2", &s->uhci[1], TYPE_VT82C686B_USB_UHCI);
++    object_initialize_child(obj, "ac97", &s->ac97, TYPE_VIA_AC97);
+ }
+ 
+ static void vt82c686b_class_init(ObjectClass *klass, const void *data)
+@@ -868,7 +990,7 @@ static void vt8231_write_config(PCIDevice *d, uint32_t addr,
+ 
+     trace_via_isa_write(addr, val, len);
+     pci_default_write_config(d, addr, val, len);
+-    if (addr == 0x50) {
++    if (addr == 0x50 && s->has_superio) {
+         /* BIT(2): enable or disable superio config io ports */
+         via_superio_io_enable(&s->via_sio, val & BIT(2));
+     }
+@@ -894,8 +1016,14 @@ static void vt8231_init(Object *obj)
+ {
+     ViaISAState *s = VIA_ISA(obj);
+ 
++    s->has_superio = true;
++    s->uhci_count = 2;
++    s->usb_devfn_offset = 2;
+     object_initialize_child(obj, "sio", &s->via_sio, TYPE_VT8231_SUPERIO);
+     object_initialize_child(obj, "pm", &s->pm, TYPE_VT8231_PM);
++    object_initialize_child(obj, "uhci1", &s->uhci[0], TYPE_VT82C686B_USB_UHCI);
++    object_initialize_child(obj, "uhci2", &s->uhci[1], TYPE_VT82C686B_USB_UHCI);
++    object_initialize_child(obj, "ac97", &s->ac97, TYPE_VIA_AC97);
+ }
+ 
+ static void vt8231_class_init(ObjectClass *klass, const void *data)
+@@ -925,6 +1053,124 @@ static const TypeInfo vt8231_isa_info = {
+ };
+ 
+ 
++/* TYPE_VT8237_ISA */
++/*
++ * The VT8237 south bridge has no integrated Super I/O (boards pair it with
++ * an external LPC Super I/O chip) and uses different PCI IDs than the
++ * VT82C686B.  Everything else is still handled by the generic VIA code.
++ */
++
++static void vt8237_write_config(PCIDevice *d, uint32_t addr,
++                                uint32_t val, int len)
++{
++    trace_via_isa_write(addr, val, len);
++    pci_default_write_config(d, addr, val, len);
++}
++
++static void vt8237_isa_reset(DeviceState *dev)
++{
++    ViaISAState *s = VIA_ISA(dev);
++    uint8_t *pci_conf = s->dev.config;
++
++    pci_set_long(pci_conf + PCI_CAPABILITY_LIST, 0x000000c0);
++    pci_set_word(pci_conf + PCI_COMMAND, PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
++                 PCI_COMMAND_MASTER | PCI_COMMAND_SPECIAL);
++    pci_set_word(pci_conf + PCI_STATUS, PCI_STATUS_DEVSEL_MEDIUM);
++}
++
++static void vt8237_init(Object *obj)
++{
++    ViaISAState *s = VIA_ISA(obj);
++
++    s->has_superio = false;
++    /*
++     * USB lives in its own PCI slot (00:10.0 - 00:10.2) on VT8237, not
++     * next to the ISA bridge as on the VT82C686B.  The USB 2.0 (EHCI)
++     * controller is created by the machine.
++     */
++    s->uhci_count = 3;
++    s->usb_devfn_offset = -8;
++    object_initialize_child(obj, "pm", &s->pm, TYPE_VT82C686B_PM);
++    /* VT8237 relies on the legacy 0x4000 PM base being programmed */
++    qdev_prop_set_bit(DEVICE(&s->pm), "default-pm-base", true);
++    /* The PM block has no SMM hand-off, ACPI mode is always active */
++    qdev_prop_set_bit(DEVICE(&s->pm), "acpi-always-on", true);
++    object_initialize_child(obj, "uhci1", &s->uhci[0], TYPE_VT8237_USB_UHCI(0));
++    object_initialize_child(obj, "uhci2", &s->uhci[1], TYPE_VT8237_USB_UHCI(1));
++    object_initialize_child(obj, "uhci3", &s->uhci[2], TYPE_VT8237_USB_UHCI(2));
++    object_initialize_child(obj, "ac97", &s->ac97, TYPE_VT8237_AC97);
++}
++
++/*
++ * Export the PIRQ routing registers to ACPI.  The VT8237 squeezes the four
++ * PIRQ routes into three bytes (0x55: bits 7-4 PIRQA, 0x56: bits 3-0 PIRQB
++ * and 7-4 PIRQC, 0x57: bits 7-4 PIRQD), so the AML fields are four bits
++ * wide and a zero value means "not routed".  The link devices themselves
++ * are emitted by the x86 ACPI table builder, which knows the slot the
++ * bridge lives in.
++ */
++static void vt8237_isa_build_aml(AcpiDevAmlIf *adev, Aml *scope)
++{
++    PCIDevice *d = PCI_DEVICE(adev);
++    Aml *sb_scope = aml_scope("\\_SB");
++    Aml *field;
++    char *region = g_strdup_printf("PCI0.S%02X.P40C", d->devfn);
++
++    aml_append(scope, aml_operation_region("P40C", AML_PCI_CONFIG,
++                                           aml_int(0x55), 3));
++    field = aml_field(region, AML_BYTE_ACC, AML_NOLOCK, AML_PRESERVE);
++    aml_append(field, aml_reserved_field(4));
++    aml_append(field, aml_named_field("PRQ0", 4));
++    aml_append(field, aml_named_field("PRQ1", 4));
++    aml_append(field, aml_named_field("PRQ2", 4));
++    aml_append(field, aml_reserved_field(4));
++    aml_append(field, aml_named_field("PRQ3", 4));
++    aml_append(sb_scope, field);
++    aml_append(scope, sb_scope);
++    g_free(region);
++
++    /*
++     * Emit the standard ISA devices (PS/2 keyboard and mouse, RTC,
++     * serial and parallel ports, floppy controller, ...).  Did we skip
++     * this the DSDT would describe the bridge but none of its children,
++     * and Windows would not find its keyboard at all.
++     */
++    qbus_build_aml(qdev_get_child_bus(DEVICE(adev), "isa.0"), scope);
++}
++
++static void vt8237_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++    AcpiDevAmlIfClass *adevc = ACPI_DEV_AML_IF_CLASS(klass);
++
++    adevc->build_dev_aml = vt8237_isa_build_aml;
++    k->realize = via_isa_realize;
++    k->config_write = vt8237_write_config;
++    k->vendor_id = PCI_VENDOR_ID_VIA;
++    k->device_id = PCI_DEVICE_ID_VIA_8237_ISA;
++    k->class_id = PCI_CLASS_BRIDGE_ISA;
++    k->revision = 0x00;
++    device_class_set_legacy_reset(dc, vt8237_isa_reset);
++    dc->desc = "VT8237 ISA bridge";
++    dc->vmsd = &vmstate_via;
++    /* Reason: part of VIA VT8237 southbridge, needs to be wired up */
++    dc->user_creatable = false;
++}
++
++static const TypeInfo vt8237_isa_info = {
++    .name          = TYPE_VT8237_ISA,
++    .parent        = TYPE_VIA_ISA,
++    .instance_size = sizeof(ViaISAState),
++    .instance_init = vt8237_init,
++    .class_init    = vt8237_class_init,
++    .interfaces    = (const InterfaceInfo[]) {
++        { TYPE_ACPI_DEV_AML_IF },
++        { },
++    },
++};
++
++
+ static void vt82c686b_register_types(void)
+ {
+     type_register_static(&via_pm_info);
+@@ -936,6 +1182,7 @@ static void vt82c686b_register_types(void)
+     type_register_static(&via_isa_info);
+     type_register_static(&vt82c686b_isa_info);
+     type_register_static(&vt8231_isa_info);
++    type_register_static(&vt8237_isa_info);
+ }
+ 
+ type_init(vt82c686b_register_types)
+diff --git a/hw/pci-host/i440fx.c b/hw/pci-host/i440fx.c
+index 44d059907f..1023d838b5 100644
+--- a/hw/pci-host/i440fx.c
++++ b/hw/pci-host/i440fx.c
+@@ -348,6 +348,19 @@ static void i440fx_class_init(ObjectClass *klass, const void *data)
+     dc->hotpluggable   = false;
+ }
+ 
++/*
++ * VIA KT600 north bridge, modelled on top of the i440FX memory
++ * controller.  Only the PCI identity differs from a plain i440FX.
++ */
++static void kt600_host_class_init(ObjectClass *klass, const void *data)
++{
++    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++
++    k->vendor_id = PCI_VENDOR_ID_VIA;
++    k->device_id = PCI_DEVICE_ID_VIA_KT600;
++    k->revision = 0x80;
++}
++
+ static const TypeInfo i440fx_info = {
+     .name          = TYPE_I440FX_PCI_DEVICE,
+     .parent        = TYPE_PCI_DEVICE,
+@@ -360,6 +373,12 @@ static const TypeInfo i440fx_info = {
+     },
+ };
+ 
++static const TypeInfo kt600_host_info = {
++    .name          = TYPE_KT600_PCI_HOST_BRIDGE,
++    .parent        = TYPE_I440FX_PCI_DEVICE,
++    .class_init    = kt600_host_class_init,
++};
++
+ static const char *i440fx_pcihost_root_bus_path(PCIHostState *host_bridge,
+                                                 PCIBus *rootbus)
+ {
+@@ -422,6 +441,7 @@ static const TypeInfo i440fx_pcihost_info = {
+ static void i440fx_register_types(void)
+ {
+     type_register_static(&i440fx_info);
++    type_register_static(&kt600_host_info);
+     type_register_static(&i440fx_pcihost_info);
+ }
+ 
+diff --git a/hw/usb/hcd-ehci-pci.c b/hw/usb/hcd-ehci-pci.c
+index fd35d25340..42e79918d2 100644
+--- a/hw/usb/hcd-ehci-pci.c
++++ b/hw/usb/hcd-ehci-pci.c
+@@ -18,6 +18,7 @@
+ #include "qemu/osdep.h"
+ #include "hw/core/qdev-properties.h"
+ #include "hw/usb/hcd-ehci.h"
++#include "hw/isa/vt82c686.h"
+ #include "migration/vmstate.h"
+ #include "qemu/module.h"
+ #include "qemu/range.h"
+@@ -211,6 +212,13 @@ static struct EHCIPCIInfo ehci_pci_info[] = {
+         .device_id = PCI_DEVICE_ID_INTEL_82801I_EHCI2,
+         .revision  = 0x03,
+         .companion = true,
++    },{
++        /* VT8237 USB 2.0 controller, 00:10.3 */
++        .name      = TYPE_VT8237_EHCI,
++        .vendor_id = PCI_VENDOR_ID_VIA,
++        .device_id = PCI_DEVICE_ID_VIA_EHCI,
++        .revision  = 0x86,
++        .companion = true,
+     }
+ };
+ 
+diff --git a/hw/usb/hcd-uhci.c b/hw/usb/hcd-uhci.c
+index a7b9fe1317..d68c7e15c6 100644
+--- a/hw/usb/hcd-uhci.c
++++ b/hw/usb/hcd-uhci.c
+@@ -37,6 +37,7 @@
+ #include "qemu/timer.h"
+ #include "qemu/iov.h"
+ #include "system/dma.h"
++#include "hw/isa/vt82c686.h"
+ #include "trace.h"
+ #include "qemu/main-loop.h"
+ #include "qemu/module.h"
+@@ -1372,6 +1373,28 @@ static UHCIInfo uhci_info[] = {
+         .revision  = 0x03,
+         .irq_pin   = 2,
+         .unplug    = false,
++    },{
++        /* VT8237 USB 1.1 controllers, 00:10.0 .. 00:10.2 */
++        .name      = TYPE_VT8237_USB_UHCI(0),
++        .vendor_id = PCI_VENDOR_ID_VIA,
++        .device_id = PCI_DEVICE_ID_VIA_UHCI,
++        .revision  = 0x81,
++        .irq_pin   = 0,
++        .unplug    = false,
++    },{
++        .name      = TYPE_VT8237_USB_UHCI(1),
++        .vendor_id = PCI_VENDOR_ID_VIA,
++        .device_id = PCI_DEVICE_ID_VIA_UHCI,
++        .revision  = 0x81,
++        .irq_pin   = 1,
++        .unplug    = false,
++    },{
++        .name      = TYPE_VT8237_USB_UHCI(2),
++        .vendor_id = PCI_VENDOR_ID_VIA,
++        .device_id = PCI_DEVICE_ID_VIA_UHCI,
++        .revision  = 0x81,
++        .irq_pin   = 2,
++        .unplug    = false,
+     }
+ };
+ 
+diff --git a/include/hw/isa/vt82c686.h b/include/hw/isa/vt82c686.h
+index ace9e6650e..6f812168b2 100644
+--- a/include/hw/isa/vt82c686.h
++++ b/include/hw/isa/vt82c686.h
+@@ -4,12 +4,18 @@
+ #include "hw/pci/pci_device.h"
+ #include "qemu/audio.h"
+ 
++#define TYPE_VT8237_ISA "vt8237-isa"
+ #define TYPE_VT82C686B_ISA "vt82c686b-isa"
+ #define TYPE_VT82C686B_USB_UHCI "vt82c686b-usb-uhci"
++#define TYPE_VT8237_USB_UHCI(index) "vt8237-usb-uhci" #index
++#define TYPE_VT8237_EHCI "vt8237-ehci"
++#define TYPE_VT8237_AC97 "vt8237-ac97"
++#define TYPE_VT6420_SATA "vt6420-sata"
+ #define TYPE_VT8231_ISA "vt8231-isa"
+ #define TYPE_VIA_AC97 "via-ac97"
+ #define TYPE_VIA_IDE "via-ide"
+ #define TYPE_VIA_MC97 "via-mc97"
++#define TYPE_VIA_PM "via-pm"
+ 
+ typedef struct {
+     uint8_t stat;
+diff --git a/include/hw/pci-host/i440fx.h b/include/hw/pci-host/i440fx.h
+index c988f70890..aa1621a81d 100644
+--- a/include/hw/pci-host/i440fx.h
++++ b/include/hw/pci-host/i440fx.h
+@@ -34,4 +34,10 @@ struct PCII440FXState {
+ 
+ #define TYPE_IGD_PASSTHROUGH_I440FX_PCI_DEVICE "igd-passthrough-i440FX"
+ 
++/*
++ * The KT600 north bridge is modelled as an i440FX compatible memory
++ * controller that reports the VIA PCI identity.  Local fork only.
++ */
++#define TYPE_KT600_PCI_HOST_BRIDGE "kt600-host"
++
+ #endif
+diff --git a/include/hw/pci/pci_ids.h b/include/hw/pci/pci_ids.h
+index 477609ed62..c4da8b7404 100644
+--- a/include/hw/pci/pci_ids.h
++++ b/include/hw/pci/pci_ids.h
+@@ -224,6 +224,12 @@
+ #define PCI_DEVICE_ID_VIA_MC97           0x3068
+ #define PCI_DEVICE_ID_VIA_8231_ISA       0x8231
+ #define PCI_DEVICE_ID_VIA_8231_PM        0x8235
++#define PCI_DEVICE_ID_VIA_8237_ISA       0x3227
++#define PCI_DEVICE_ID_VIA_8237_PM        0x3227  /* function 4 */
++#define PCI_DEVICE_ID_VIA_8237_AC97      0x3059
++#define PCI_DEVICE_ID_VIA_8237_SATA      0x3149
++#define PCI_DEVICE_ID_VIA_EHCI           0x3104
++#define PCI_DEVICE_ID_VIA_KT600          0x3189
+ 
+ #define PCI_VENDOR_ID_MARVELL            0x11ab
+ #define PCI_DEVICE_ID_MARVELL_MV6436X    0x6460
+diff --git a/target/i386/cpu.c b/target/i386/cpu.c
+index 40974bee26..0d0008fc38 100644
+--- a/target/i386/cpu.c
++++ b/target/i386/cpu.c
+@@ -3823,6 +3823,26 @@ static const X86CPUDefinition builtin_x86_defs[] = {
+         .xlevel = 0x80000008,
+         .model_id = "QEMU Virtual CPU version " QEMU_HW_VERSION,
+     },
++    {
++        /*
++         * Socket A Athlon XP (Barton core), as fitted to the KT600
++         * boards.  Family 6 model 10 is the Barton CPUID signature.
++         */
++        .name = "athlon-xp",
++        .level = 2,
++        .vendor = CPUID_VENDOR_AMD,
++        .family = 6,
++        .model = 10,
++        .stepping = 0,
++        /* Barton has SSE but not SSE2, unlike the generic "athlon" model */
++        .features[FEAT_1_EDX] =
++            (PPRO_FEATURES & ~CPUID_SSE2) | CPUID_PSE36 | CPUID_VME |
++            CPUID_MTRR | CPUID_MCA,
++        .features[FEAT_8000_0001_EDX] =
++            CPUID_EXT2_MMXEXT | CPUID_EXT2_3DNOW | CPUID_EXT2_3DNOWEXT,
++        .xlevel = 0x80000008,
++        .model_id = "AMD Athlon(tm) XP 2500+ @ 1.83GHz",
++    },
+     {
+         .name = "n270",
+         .level = 10,

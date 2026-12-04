@@ -1,0 +1,32 @@
+# NOTICE — 来源与使用限制
+
+## AI 辅助内容声明
+
+本仓库中的补丁与文档在开发过程中使用了 **AI 编码助手** 的协助。
+QEMU 项目当前的政策（[`docs/devel/code-provenance.rst`](https://gitlab.com/qemu-project/qemu/-/blob/master/docs/devel/code-provenance.rst)）
+明确规定：
+
+> QEMU 项目政策是**拒绝任何被认为包含或源自 AI 生成内容的贡献**……
+> 该政策不适用于 AI 的其他用途，例如研究 API 或算法、静态分析或调试，
+> 只要其输出未被包含在贡献中。
+
+因此：
+
+- **本项目是个人兴趣项目，不是 QEMU 的一部分。**
+- **本仓库中的任何代码/补丁都不得提交到 QEMU 上游**（qemu-devel 邮件列表、
+  GitLab/GitHub 合并请求等）。QEMU 会拒绝此类贡献。
+- 若你希望把这些改动上游化，你必须**自行重写**相关代码，并按照 QEMU 的
+  DCO / 来源认证流程承担责任。请勿直接转发本仓库的补丁。
+- 本仓库仅用于个人复古系统、驱动实验与学习，按现状提供，不提供任何担保。
+
+## 许可证
+
+- QEMU 相关补丁：**GPL-2.0-or-later**（与 QEMU 上游一致）。
+- SeaAwardBIOS 相关补丁：遵循
+  [SeaAwardBIOS](https://github.com/EastCation/SeaAwardBIOS) 的许可证。
+- `bios/bios.bin` 为使用 SeaAwardBIOS 源码构建的固件。
+
+## 商标
+
+VIA、KT600、VT8237、Athlon、Windows 等为其各自所有者的商标。本项目与上述
+公司无关联。

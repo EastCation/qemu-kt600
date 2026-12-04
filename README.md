@@ -1,0 +1,138 @@
+# MoeRain C-KT600L — QEMU `kt600` 主板机型
+
+一个真实的 VIA **KT600 + VT8237** Socket A 主板模拟，用于在 QEMU 中运行
+32 位 Linux 与 Windows XP / 2000。QEMU 机型名为 `kt600`，主板型号为
+**MoeRain C-KT600L**。
+
+> 这是一个**个人**兴趣项目，用于复古系统与驱动实验。
+> **它不是 QEMU 官方的一部分，且绝不能提交到 QEMU 上游。**
+> 详见 [NOTICE.md](NOTICE.md)。
+
+---
+
+## 状态
+
+| 项目 | 状态 |
+|------|------|
+| Windows XP SP3 安装 + 启动 | ✅ 已验证（中文版，PATA 主盘） |
+| Alpine Linux 6.6 32 位启动 | ✅ 已验证（串口登录） |
+| ACPI（VIA PM / PIRQ） | ✅ 无 Error/Warning，link 10/10/11/11 |
+| PS/2 键盘 / 鼠标 | ✅ 已验证 |
+| SATA（VT6420，`sata_via`） | ✅ 链路 up，识别硬盘 |
+| USB 2.0（3×UHCI + 1×EHCI） | ✅ 4 个总线，设备枚举正常 |
+| AC'97 音频 | ✅ 控制器识别（驱动见下） |
+| 串口 ×2 / 并口 / 软驱 | ✅ 已验证 |
+| 真实主板 BIOS 直接启动 | ❌ 不可用（见“已知限制”） |
+
+## 硬件与设备树
+
+- **CPU**：`athlon-xp`，固定为 *AMD Athlon(tm) XP 2500+ @ 1.83GHz*（Barton，Family 6 / Model 10，无 SSE2）
+- **北桥**：KT600 `1106:3189`（i440fx 子类近似，PAM 0x59）
+- **南桥**：VT8237 ISA `1106:3227`
+- **IDE**：VT82C586B `1106:0571`（`pata_via`，两个通道）
+- **SATA**：VT6420 `1106:3149`（`sata_via`）
+- **USB**：3× UHCI `1106:3038` + 1× EHCI `1106:3104`（EHCI 6 端口，UHCI 为其 companion）
+- **音频**：VT8237 AC'97 `1106:3059` + MC'97 `1106:3068`
+- **网卡**：Realtek RTL8139（默认）
+- **超级 I/O**：2× 串口、1× 并口、1× 软驱、PS/2 键鼠
+
+PIRQ[A-D] 默认路由为 `10:10:11:11`，使用外部 8259 + IOAPIC（`has-pic=false`）。
+
+## 构建
+
+### 1. QEMU
+
+需要基于 **QEMU v11.2.0-rc3**（commit `f210851c08`）。
+
+```bash
+git clone https://github.com/qemu/qemu
+cd qemu
+git checkout f210851c08
+git apply /path/to/patches/qemu-kt600.patch
+
+mkdir build && cd build
+../configure --target-list=x86_64-softmmu --disable-docs --disable-werror
+ninja
+```
+
+Windows 上推荐 MSYS2（`MINGW64`），并使用 `x86_64-elf` 交叉工具链构建固件。
+
+### 2. 固件（SeaAwardBIOS）
+
+使用 [SeaAwardBIOS](https://github.com/EastCation/SeaAwardBIOS)：
+
+```bash
+git clone https://github.com/EastCation/SeaAwardBIOS
+cd SeaAwardBIOS
+git apply /path/to/patches/seaawardbios-kt600.patch
+
+make -j16 OUT=out/ CROSS_PREFIX=x86_64-elf- HOSTCC=gcc PYTHON=python3
+# 产物：out/bios.bin（262144 字节）
+```
+
+补丁为固件加入 VIA KT600 识别，使其对 `1106:3189` 使用 i440fx PAM 影子路径。
+
+> 本仓库 `bios/bios.bin` 是已构建好的固件，可直接使用。
+
+## 运行
+
+启动已安装的 Windows XP：
+
+```bash
+qemu-system-x86_64 \
+  -M kt600 -bios bios.bin -m 512 \
+  -drive if=none,id=hda,format=qcow2,file=winxp.qcow2 \
+  -device ide-hd,drive=hda,bus=ide.0 \
+  -vga std
+```
+
+从 ISO 安装 / 启动 Linux：
+
+```bash
+qemu-system-x86_64 \
+  -M kt600 -bios bios.bin -m 512 \
+  -cdrom install.iso \
+  -drive if=none,id=sata0,format=raw,file=sata.img \
+  -device ide-hd,drive=sata0,bus=sata.0
+```
+
+## 已知限制 / 近似项
+
+本项目追求“行为真实”，但以下部分为近似实现，并非逐寄存器复刻：
+
+- **北桥**：KT600 用 i440fx 子类实现（PCI ID 为 `1106:3189`），影子寄存器沿用
+  i440fx 的 PAM（0x59），而非真实的 VIA 北桥寄存器。
+- **电源管理**：复用 VT82C686B 的 VIA PM，而非 VT8237 的完整实现。
+- **SATA**：采用 VT6420 寄存器布局，以便 `sata_via` 的 vt6420 驱动绑定。
+- **USB**：EHCI/UHCI companion 拓扑按 VT8237 组织，但控制器模型来自通用 EHCI/UHCI。
+
+### 关于真实 BIOS（`Hkt600lv140.bin`）
+
+真实的 H-KT600L BIOS 是**压缩的 Award 6.00 镜像**：
+
+| 偏移 | 内容 |
+|------|------|
+| `0x00016` | 主板标识 `HKT600L.V14`（压缩流中的字面量） |
+| `0x37400` | `= Award Decompression Bios =`（解压器） |
+| `0x3E000` | `Award BootBlock BIOS v1.0`（8 KB 引导块） |
+| `0x3FFE8` | Award BIOS ID `6A6LY00GC` |
+| 压缩模块 | `ACPITBL.BIN`、`awardext.rom`、`awardeyt.rom`、`AwardBmp.bmp` |
+
+该镜像**无法在 QEMU 中直接启动**：其引导块需要解压主镜像到真实的 KT600 北桥
+影子 RAM 并校验，而本机型使用 i440fx 近似的 PAM，引导块写入的是真实 VIA 北桥
+寄存器，影子 RAM 不会被正确启用，因此停在 `BIOS ROM checksum error`。这不是单纯
+的校验和字节问题（已测试文件末尾、`0x1FFFF`、`0x2FFFF` 均无效）。
+
+因此本机型使用 **SeaAwardBIOS** 作为固件，真实 BIOS 仅作为参考
+（板名、Award ID、ACPI 表所在模块）。
+
+## 致谢
+
+- [QEMU](https://www.qemu.org/)
+- [SeaAwardBIOS](https://github.com/EastCation/SeaAwardBIOS)
+- [The Retro Web — Top Star H-KT600L](https://theretroweb.com/motherboards/s/top-star-h-kt600l)
+
+## 许可证
+
+QEMU 补丁遵循 **GPL-2.0-or-later**（与 QEMU 一致）。SeaAwardBIOS 补丁遵循其
+上游许可证。详见 [NOTICE.md](NOTICE.md)。
