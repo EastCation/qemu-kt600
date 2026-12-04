@@ -651,10 +651,10 @@ index 6bb73b8731..4de152069e 100644
  i386_ss.add(when: 'CONFIG_MICROVM', if_true: files('x86-common.c', 'microvm.c', 'acpi-microvm.c', 'microvm-dt.c'))
  i386_ss.add(when: 'CONFIG_NITRO_ENCLAVE', if_true: files('nitro_enclave.c'))
 diff --git a/hw/ide/via.c b/hw/ide/via.c
-index 6c0610ff41..70e0d72d8c 100644
+index 6c0610ff41..b19ec7bb52 100644
 --- a/hw/ide/via.c
 +++ b/hw/ide/via.c
-@@ -272,9 +272,218 @@ static const TypeInfo via_ide_info = {
+@@ -272,9 +272,226 @@ static const TypeInfo via_ide_info = {
      .class_init    = via_ide_class_init,
  };
  
@@ -662,9 +662,9 @@ index 6c0610ff41..70e0d72d8c 100644
 + * VIA VT6420 SATA controller, the SATA part of the VT8237 south bridge.
 + *
 + * It is a two-port SATA controller built on the standard PCI IDE/BMDMA
-+ * register layout, plus a memory BAR (BAR 5) holding the per-port SATA
-+ * control/status registers.  This is exactly the interface the Linux
-+ * sata_via driver (vt6420) expects.
++ * register layout, plus a 256-byte I/O BAR (BAR 5) holding the per-port
++ * SATA control/status registers.  This is exactly the interface the
++ * Linux sata_via driver (vt6420) and the Windows viamraid driver expect.
 + */
 +typedef struct ViaSATAState {
 +    PCIIDEState parent_obj;
@@ -813,7 +813,15 @@ index 6c0610ff41..70e0d72d8c 100644
 +
 +    memory_region_init_io(&s->scr_bar, OBJECT(d), &via_sata_scr_ops, s,
 +                          "vt6420-sata-scr", 2 * VIA_SATA_SCR_PORT_SIZE);
-+    pci_register_bar(dev, 5, PCI_BASE_ADDRESS_SPACE_MEMORY, &s->scr_bar);
++    /*
++     * On the VT6420 all six BARs, including the 256-byte SATA
++     * status/control window in BAR 5, live in I/O space.  The Windows
++     * viamraid driver enumerates them as I/O resources and accesses the
++     * SCRs with IN/OUT; exposing BAR5 as memory makes it read an
++     * unassigned port (0xff), which is interpreted as a device having
++     * DET=0xf on every channel and makes HwInitialize fail.
++     */
++    pci_register_bar(dev, 5, PCI_BASE_ADDRESS_SPACE_IO, &s->scr_bar);
 +
 +    for (i = 0; i < ARRAY_SIZE(d->bus); i++) {
 +        ide_bus_init(&d->bus[i], sizeof(d->bus[i]), ds, i, 1);

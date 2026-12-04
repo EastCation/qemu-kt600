@@ -10,9 +10,14 @@ Update 2026-12-05
   `1106:4552`, revision `0x60`; implement byte-lane access to the AC'97
   command register so the VIA WDM driver's 8/16-bit accesses work.
   `VIAUDIO.INF` now matches and installs.
-- SATA (VT6420): allow the guest to write `PCI_CLASS_PROG` (the Windows
-  `viamraid` driver writes `0x01048f06`, switching prog-if `0x80` -> `0x8f`)
-  and expose subsystem `1106:3149`.
+- SATA (VT6420): expose BAR 5 (SStatus/SError/SControl) as a 256-byte
+  **I/O** window instead of MMIO.  The Windows `viamraid` driver reads the
+  SCRs with `ScsiPortReadPortUlong` (`IN`); with an MMIO BAR5 those reads
+  hit an unassigned port and return `0xff`, so the driver saw `DET=0xf` on
+  every channel and failed `HwInitialize` with Code 10.  The controller now
+  initialises correctly.  Also allow the guest to write `PCI_CLASS_PROG`
+  (`viamraid` writes `0x01048f06`, prog-if `0x80` -> `0x8f`) and expose
+  subsystem `1106:3149`.
 - Runtime: every install/start script now passes `-audio sdl`; bundled QEMU
   executable refreshed to include the fixes above.
 
@@ -25,9 +30,10 @@ Tested
 - ACPI: VIA PM + 4-bit PIRQ links at 10/10/11/11, no errors.
 - VT8237 AC'97: VIA WDM driver (`VIAUDIO.INF`) installs and programs the
   codec; runtime scripts use `-audio sdl`.
-- VT6420 SATA: config space accepts the `viamraid` driver's prog-if write;
-  the controller binds without warnings (single blank disks still need a
-  RAID volume to be enumerated, as on real hardware).
+- VT6420 SATA: the Windows `viamraid` driver initialises, stays enabled and
+  polls SStatus; Device Manager shows “VIA RAID Controller - 3149” with no
+  error, both with and without a disk.  A disk attached to `sata.0` is
+  enumerated.
 
 Assets
 ------
@@ -60,7 +66,7 @@ nothing so it continues from the hard disk.
 Runtime includes `SDL2.dll` (the bundled QEMU links SDL2; `SDL3.dll` is also
 present for builds that need it).
 
-SHA-256: `1d8f8f0ff677bb1f4f300885a2546bde2e91773925c537d0db19535f9a6dec3c`
+SHA-256: `c5e584887063fed24a64a1462813685565c8310abe9a181f53524c32f974a84c`
 
 Build
 -----

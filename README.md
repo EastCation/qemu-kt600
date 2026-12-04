@@ -18,7 +18,7 @@
 | Alpine Linux 6.6 32 位启动 | ✅ 已验证（串口登录） |
 | ACPI（VIA PM / PIRQ） | ✅ 无 Error/Warning，link 10/10/11/11 |
 | PS/2 键盘 / 鼠标 | ✅ 已验证 |
-| SATA（VT6420，`sata_via`） | ✅ Linux 链路 up；Windows 用 `viamraid` 驱动绑定（裸盘需先建 RAID 卷） |
+| SATA（VT6420，`sata_via` / `viamraid`） | ✅ Linux 链路 up；Windows `viamraid` 驱动正常启动（BAR5 为 I/O 空间，单盘可用） |
 | USB 2.0（3×UHCI + 1×EHCI） | ✅ 4 个总线，设备枚举正常 |
 | AC'97 音频 | ✅ VIA WDM 驱动可安装、编解码器有实际寄存器活动（默认 `-audio sdl`） |
 | 串口 ×2 / 并口 / 软驱 | ✅ 已验证 |
@@ -141,7 +141,11 @@ qemu-system-x86_64 -M kt600 -bios bios.bin -m 512 \
 - **北桥**：KT600 用 i440fx 子类实现（PCI ID 为 `1106:3189`），影子寄存器沿用
   i440fx 的 PAM（0x59），而非真实的 VIA 北桥寄存器。
 - **电源管理**：复用 VT82C686B 的 VIA PM，而非 VT8237 的完整实现。
-- **SATA**：采用 VT6420 寄存器布局，以便 `sata_via` 的 vt6420 驱动绑定。
+- **SATA**：采用 VT6420 寄存器布局（BAR5 为 256 字节 I/O 窗口，两个 SATA
+  端口各占 128 字节），以便 `sata_via` 的 vt6420 驱动与 Windows `viamraid`
+  驱动绑定。Windows 驱动用 `IN`/`OUT` 访问 SStatus/SControl，因此 BAR5 必须
+  声明为 I/O 空间；若声明为 MMIO，`IN` 会读到 `0xff`（DET=0xf），驱动会
+  误判每个通道都有设备并最终以 Code 10 失败。
 - **USB**：EHCI/UHCI companion 拓扑按 VT8237 组织，但控制器模型来自通用 EHCI/UHCI。
 
 ### 关于真实 BIOS（`Hkt600lv140.bin`）
