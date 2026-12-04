@@ -66,7 +66,7 @@ nothing so it continues from the hard disk.
 Runtime includes `SDL2.dll` (the bundled QEMU links SDL2; `SDL3.dll` is also
 present for builds that need it).
 
-SHA-256: `c5e584887063fed24a64a1462813685565c8310abe9a181f53524c32f974a84c`
+SHA-256: `74da856b81d713985c092ee665838f85d4b76579849b76a663d7a659235e804d`
 
 Build
 -----
