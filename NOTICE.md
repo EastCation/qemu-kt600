@@ -26,6 +26,19 @@ QEMU 项目当前的政策（[`docs/devel/code-provenance.rst`](https://gitlab.c
   [SeaAwardBIOS](https://github.com/EastCation/SeaAwardBIOS) 的许可证。
 - `bios/bios.bin` 为使用 SeaAwardBIOS 源码构建的固件。
 
+## 第三方代码 — 3dfx Voodoo3
+
+`patches/qemu-voodoo3.patch` 包含第三方代码：
+
+- 原始来源：[Falke3434/QEmu-3Dfx-Voodoo-3-Port](https://github.com/Falke3434/QEmu-3Dfx-Voodoo-3-Port)
+- 设备模型源自 [86Box](https://github.com/86Box/86Box) 的 Voodoo3/Banshee 实现
+  （作者：Sarah Walker 等）
+- 许可证：**GPL-2.0-or-later**（与 QEMU 兼容）
+
+本仓库在该移植的基础上增加了 `voodoo3-vga` 子类型（默认启用 legacy VGA）
+以及 `system/vl.c` 中关闭默认 VGA 的挂钩。Voodoo3 的 ROM/BIOS **不随本仓库
+或发行包分发**；用户需自行提供合法获得的显卡 BIOS。
+
 ## 商标
 
 VIA、KT600、VT8237、Athlon、Windows 等为其各自所有者的商标。本项目与上述

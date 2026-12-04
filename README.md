@@ -22,6 +22,7 @@
 | USB 2.0（3×UHCI + 1×EHCI） | ✅ 4 个总线，设备枚举正常 |
 | AC'97 音频 | ✅ 控制器识别（驱动见下） |
 | 串口 ×2 / 并口 / 软驱 | ✅ 已验证 |
+| 3dfx Voodoo3 PCI（可选） | ✅ XP 安装界面 / VGA 文本已实测 |
 | 真实主板 BIOS 直接启动 | ❌ 不可用（见“已知限制”） |
 
 ## 硬件与设备树
@@ -49,6 +50,8 @@ git clone https://github.com/qemu/qemu
 cd qemu
 git checkout f210851c08
 git apply /path/to/patches/qemu-kt600.patch
+# 可选：3dfx Voodoo3 / Banshee PCI 显卡（GPL-2.0-or-later，移植自 86Box）
+git apply /path/to/patches/qemu-voodoo3.patch
 
 mkdir build && cd build
 ../configure --target-list=x86_64-softmmu --disable-docs --disable-werror
@@ -96,6 +99,26 @@ qemu-system-x86_64 \
   -device ide-hd,drive=sata0,bus=sata.0
 ```
 
+### 3dfx Voodoo3（可选）
+
+`patches/qemu-voodoo3.patch` 加入 `voodoo3` 与 `voodoo3-vga` 两个 PCI 设备
+（移植自 [QEmu-3Dfx-Voodoo-3-Port](https://github.com/Falke3434/QEmu-3Dfx-Voodoo-3-Port)，
+原始实现来自 86Box，GPL-2.0-or-later）。`voodoo3-vga` 默认启用 legacy VGA，
+可直接作为唯一主显卡使用，无需 `-vga`：
+
+```bash
+qemu-system-x86_64 -M kt600 -bios bios.bin -m 512 \
+  -device voodoo3-vga,romfile=/path/to/3k12sd.rom \
+  -drive if=none,id=hda,format=qcow2,file=winxp.qcow2 \
+  -device ide-hd,drive=hda,bus=ide.0 -boot order=c
+```
+
+- ROM **不随仓库/发行包提供**，请自备 Voodoo3 BIOS（例如 V3 3000 的
+  `3k12sd.rom`，64 KB）。
+- 默认 `model=3`（V3 3000）；V3 2000 的 BIOS 用 `model=2`。
+- XP/2000 安装阶段的 VGA/VESA 文本界面可用；装完系统后需自行安装 3dfx 驱动。
+- 普通 `voodoo3` 设备是纯 3D 加速卡（`legacy-vga` 默认关闭），可作为第二块卡。
+
 ## 已知限制 / 近似项
 
 本项目追求“行为真实”，但以下部分为近似实现，并非逐寄存器复刻：
@@ -130,6 +153,8 @@ qemu-system-x86_64 \
 
 - [QEMU](https://www.qemu.org/)
 - [SeaAwardBIOS](https://github.com/EastCation/SeaAwardBIOS)
+- [QEmu-3Dfx-Voodoo-3-Port](https://github.com/Falke3434/QEmu-3Dfx-Voodoo-3-Port)（Voodoo3 设备，GPL-2.0-or-later）
+- [86Box](https://github.com/86Box/86Box)（Voodoo3/Banshee 原始设备模型）
 - [The Retro Web — Top Star H-KT600L](https://theretroweb.com/motherboards/s/top-star-h-kt600l)
 
 ## 许可证

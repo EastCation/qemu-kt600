@@ -15,6 +15,8 @@ Tested
 Assets
 ------
 - `qemu-kt600.patch` — apply to QEMU **v11.2.0-rc3** (`f210851c08`).
+- `qemu-voodoo3.patch` — optional 3dfx Voodoo3/Banshee PCI device
+  (ported from 86Box, GPL-2.0-or-later). Adds `voodoo3` and `voodoo3-vga`.
 - `seaawardbios-kt600.patch` — apply to [SeaAwardBIOS](https://github.com/EastCation/SeaAwardBIOS).
 - `bios.bin` — prebuilt SeaAwardBIOS firmware (262144 bytes).
 
@@ -28,10 +30,19 @@ Extract anywhere, then:
 - `install-2000.bat "D:\ISOs\win2000.iso"` — same for Windows 2000
 - `start-xp.bat` / `start-2000.bat` — boot an installed system
 
+Optional 3dfx Voodoo3 as the primary display (supply your own Voodoo3 BIOS;
+none is bundled):
+- `install-xp-voodoo3.bat "D:\ISOs\winxp.iso" [voodoo3.rom]`
+- `start-xp-voodoo3.bat [voodoo3.rom]`
+- or directly: `-device voodoo3-vga,romfile=D:\path\3k12sd.rom`
+  (no `-vga` needed; `voodoo3-vga` is detected as the only primary VGA).
+
 On first boot press a key at the CD prompt; on the post-copy reboot press
 nothing so it continues from the hard disk.
 
-SHA-256: `218db960dc7123796abbeec95d1398c8e6a8507f1f143f2a7c4b12051cd25b46`
+Runtime includes `SDL3.dll` (required by the bundled SDL2 build).
+
+SHA-256: `d0ff32b57e496eae7ca928ddf0968e4bc042be987ef039c0861947d548923913`
 
 Build
 -----
