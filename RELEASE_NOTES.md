@@ -18,6 +18,21 @@ Assets
 - `seaawardbios-kt600.patch` — apply to [SeaAwardBIOS](https://github.com/EastCation/SeaAwardBIOS).
 - `bios.bin` — prebuilt SeaAwardBIOS firmware (262144 bytes).
 
+Runtime package (Windows x64)
+-----------------------------
+`kt600-runtime-win64.zip` (≈ 67 MB) is a self-contained portable build:
+QEMU exe + DLLs + `pc-bios` + `bios.bin` + `drivers.iso` + install/start scripts.
+
+Extract anywhere, then:
+- `install-xp.bat "D:\ISOs\winxp.iso"` — create disk and boot XP setup
+- `install-2000.bat "D:\ISOs\win2000.iso"` — same for Windows 2000
+- `start-xp.bat` / `start-2000.bat` — boot an installed system
+
+On first boot press a key at the CD prompt; on the post-copy reboot press
+nothing so it continues from the hard disk.
+
+SHA-256: `218db960dc7123796abbeec95d1398c8e6a8507f1f143f2a7c4b12051cd25b46`
+
 Build
 -----
 See `README.md` in the repository.
