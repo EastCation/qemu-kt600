@@ -1,3 +1,21 @@
+MoeRain C-KT600L — QEMU `kt600` v0.4.1
+========================================
+
+Follow-up snapshot. With WHPX acceleration the machine now defaults to
+the host CPU model, so the guest sees SSE2 and other host features.
+
+修复 / 变更（v0.4.1）
+---------------------
+
+- **WHPX 下默认使用 host CPU**：`kt600` 的默认 CPU 改为动态选择：
+  - TCG（默认）：仍是 `athlon-xp`（AMD Athlon XP 2500+ @ 1.83GHz）。
+  - `-accel whpx` 或 `-M kt600,...,accel=whpx`：默认 `host`，向 guest
+    暴露宿主 CPU 的 SSE2 等指令集，避免 Windows 图形驱动退回慢速路径
+    （表现为刷新率偏低，即使显示属性仍报告 60/70 Hz）。
+  - 显式 `-cpu athlon-xp` 仍可强制回真实型号。
+- `qemu-kt600.patch` 更新；`kt600-runtime-win64.zip` 更新 QEMU 可执行
+  文件与 README（新增 WHPX / 硬件加速说明）。
+
 MoeRain C-KT600L — QEMU `kt600` v0.4.0
 ========================================
 

@@ -2829,10 +2829,10 @@ index 0000000000..bc4a495ff2
 +type_init(hayes_modem_register_types)
 diff --git a/hw/i386/kt600.c b/hw/i386/kt600.c
 new file mode 100644
-index 0000000000..f305d84fac
+index 0000000000..6415ea42ee
 --- /dev/null
 +++ b/hw/i386/kt600.c
-@@ -0,0 +1,380 @@
+@@ -0,0 +1,401 @@
 +/*
 + * MoeRain C-KT600L: VIA KT600 north bridge + VT8237 south bridge,
 + * Socket A / AMD Athlon motherboard.
@@ -2874,6 +2874,7 @@ index 0000000000..f305d84fac
 +#include "hw/i386/kvm/clock.h"
 +#include "system/kvm.h"
 +#include "system/tcg.h"
++#include "system/whpx.h"
 +#include "system/reset.h"
 +#include "system/system.h"
 +#include "system/memory.h"
@@ -3152,14 +3153,34 @@ index 0000000000..f305d84fac
 +    pc_nic_init(pcmc, isa_bus, pcms->pcibus);
 +}
 +
++static const char *kt600_get_default_cpu_type(const MachineState *ms)
++{
++    /*
++     * WHPX runs the guest on the host CPU and can expose its full
++     * feature set.  The authentic Socket A model hides SSE2 and newer
++     * instructions, which makes the Windows display driver fall back to
++     * much slower code paths (visible as a low refresh rate even though
++     * the mode is reported as 60/70 Hz).  Keep the Athlon XP model for
++     * TCG, which is the default and the authentic 32-bit target, and use
++     * the host CPU whenever WHPX acceleration is active.
++     */
++    (void)ms;
++
++    if (whpx_enabled()) {
++        return X86_CPU_TYPE_NAME("host");
++    }
++
++    return X86_CPU_TYPE_NAME("athlon-xp");
++}
++
 +static void kt600_machine_options(MachineClass *m)
 +{
 +    PCMachineClass *pcmc = PC_MACHINE_CLASS(m);
 +
 +    pcmc->pci_root_uid = 0;
 +    pcmc->default_cpu_version = 1;
-+    /* Socket A: default to an Athlon XP 2500+ (Barton) */
-+    m->default_cpu_type = X86_CPU_TYPE_NAME("athlon-xp");
++    /* Socket A: Athlon XP 2500+ (Barton) under TCG; host CPU under WHPX */
++    m->get_default_cpu_type = kt600_get_default_cpu_type;
 +
 +    m->family = "kt600";
 +    m->desc = "MoeRain C-KT600L (VIA KT600 + VT8237)";

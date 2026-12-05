@@ -30,7 +30,7 @@
 
 ## 硬件与设备树
 
-- **CPU**：`athlon-xp`，固定为 *AMD Athlon(tm) XP 2500+ @ 1.83GHz*（Barton，Family 6 / Model 10，无 SSE2）
+- **CPU**：TCG 下默认 `athlon-xp`（*AMD Athlon(tm) XP 2500+ @ 1.83GHz*，Barton，Family 6 / Model 10，无 SSE2）；使用 `-accel whpx` 时默认 `host`，以暴露宿主 CPU 的 SSE2 等特性。显式 `-cpu athlon-xp` 可强制回真实型号。
 - **北桥**：KT600 `1106:3189`（i440fx 子类近似，PAM 0x59）
 - **南桥**：VT8237 ISA `1106:3227`
 - **IDE**：VT82C586B `1106:0571`（`pata_via`，两个通道）
@@ -45,6 +45,17 @@
 - **超级 I/O**：2× 串口、1× 并口、1× 软驱、PS/2 键鼠
 
 PIRQ[A-D] 默认路由为 `10:10:11:11`，使用外部 8259 + IOAPIC（`has-pic=false`）。
+
+### 硬件加速（WHPX）
+
+默认使用 TCG（纯软件），CPU 为 Athlon XP 2500+。Windows 上可加
+`-accel whpx` 使用 WHPX；此时 `kt600` 的默认 CPU 自动切换为 `host`，
+向 guest 暴露宿主 CPU 的 SSE2 等指令集，避免 Windows 图形驱动退回慢速
+路径。若仍需模拟 Athlon XP，显式加 `-cpu athlon-xp` 即可覆盖：
+
+```bash
+qemu-system-x86_64 -M kt600 -accel whpx -cpu athlon-xp ...
+```
 
 ## 构建
 
