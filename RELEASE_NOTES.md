@@ -20,6 +20,12 @@ Update 2026-12-05
   subsystem `1106:3149`.
 - Runtime: every install/start script now passes `-audio sdl`; bundled QEMU
   executable refreshed to include the fixes above.
+- `hayes-modem`: new ISA Hayes-compatible modem (`-device hayes-modem,attach=COM2`;
+  `attach=COM1..COM4`, default COM2).  Implements a 16550-style serial port,
+  standard AT commands, dial (`ATDT0`, `ATDT0.0.0.0`, ...), and PPP with
+  LCP/IPCP and no authentication.  Each instance has its own Slirp network
+  (`10.0.3.0/24`: host `10.0.3.2`, guest `10.0.3.15`, DNS `10.0.3.3`).
+  Runtime scripts now pass `-serial null` and the modem.
 
 Tested
 ------
@@ -34,6 +40,11 @@ Tested
   polls SStatus; Device Manager shows “VIA RAID Controller - 3149” with no
   error, both with and without a disk.  A disk attached to `sata.0` is
   enumerated.
+- Modem: Windows 2000 + “Standard 33600 bps Modem” on COM2; dialing `0`
+  gives `ATDT0` -> `CONNECT` -> LCP/IPCP -> PPP adapter `10.0.3.15`.
+  `ping 10.0.3.2`, `ping 10.0.3.3` and `ping 8.8.8.8` all succeed.
+  Linux (Alpine + pppd) on the same `kt600` machine also connects and
+  browses via `wget`/DNS.
 
 Assets
 ------
@@ -66,7 +77,7 @@ nothing so it continues from the hard disk.
 Runtime includes `SDL2.dll` (the bundled QEMU links SDL2; `SDL3.dll` is also
 present for builds that need it).
 
-SHA-256: `74da856b81d713985c092ee665838f85d4b76579849b76a663d7a659235e804d`
+SHA-256: `3a0950eea2fd809131f062ef01addabe0998541a17ce9469490ebd555c1788f6`
 
 Build
 -----

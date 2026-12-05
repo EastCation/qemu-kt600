@@ -22,6 +22,7 @@
 | USB 2.0（3×UHCI + 1×EHCI） | ✅ 4 个总线，设备枚举正常 |
 | AC'97 音频 | ✅ VIA WDM 驱动可安装、编解码器有实际寄存器活动（默认 `-audio sdl`） |
 | 串口 ×2 / 并口 / 软驱 | ✅ 已验证 |
+| 拨号调制解调器（`hayes-modem`，内置 Slirp） | ✅ Windows 2000 拨 `0` 成功；Linux `pppd` 已验证 |
 | 3dfx Voodoo3 PCI（可选） | ✅ XP 安装界面 / VGA 文本已实测 |
 | 真实主板 BIOS 直接启动 | ❌ 不可用（见“已知限制”） |
 
@@ -35,6 +36,8 @@
 - **USB**：3× UHCI `1106:3038` + 1× EHCI `1106:3104`（EHCI 6 端口，UHCI 为其 companion）
 - **音频**：VT8237 AC'97 `1106:3059` + MC'97 `1106:3068`
 - **网卡**：Realtek RTL8139（默认）
+- **调制解调器**：可选 Hayes 兼容 `hayes-modem`，接在 COM1–COM4 之一（默认 COM2），
+  内置 AT 命令 + PPP + 独立 Slirp（`10.0.3.0/24`）
 - **超级 I/O**：2× 串口、1× 并口、1× 软驱、PS/2 键鼠
 
 PIRQ[A-D] 默认路由为 `10:10:11:11`，使用外部 8259 + IOAPIC（`has-pic=false`）。
@@ -113,6 +116,29 @@ qemu-system-x86_64 -M kt600 -bios bios.bin -m 512 -audio sdl \
 `-audio sdl` 使用宿主 SDL 音频后端；也可换成 `-audio dsound` 或
 `-audio wav,path=out.wav` 便于抓取输出。装完驱动后设备管理器中的
 “多媒体音频控制器”即消失，系统声音可正常播放。
+
+### 拨号调制解调器（`hayes-modem`）
+
+`kt600` 附带一个 Hayes 兼容的内置调制解调器：它是标准 16550 串口 +
+AT 命令 + PPP（LCP/IPCP）实现，每个实例自带一份独立 Slirp，拨通后
+即可直接访问网络（含 DNS）。运行时脚本默认已启用：
+
+```bash
+qemu-system-x86_64 -M kt600 -bios bios.bin -m 512 \
+  -serial null -device hayes-modem,attach=COM2
+```
+
+- `attach=COM1..COM4` 选择串口（默认 **COM2**）；`-serial null` 只是
+  占住 COM1，避免它被当成串口控制台。
+- 拨号：电话号码填 `0`（或 `0.0.0.0`）即可。`ATDT0` 会立即 `CONNECT`
+  并进入 PPP 数据模式；这些 `0` 只是占位号码，不做真实呼叫。
+- Windows 2000/XP：在“电话和调制解调器选项 → 调制解调器 → 添加”中
+  选择“标准 33600 bps 调制解调器”，端口选 **COM2**；然后新建拨号连接，
+  号码填 `0` 即可。连接成功后 `ipconfig` 会看到 PPP 适配器
+  `10.0.3.15`，网关 `10.0.3.2`，DNS `10.0.3.3`。
+- Linux：用 `pppd` 在该串口上执行 `ATDT0` 初始化即可，会得到
+  `10.0.3.15 / 10.0.3.2`（已用 Alpine + pppd 2.5 验证）。
+- 调试：给设备加 `debug=true`，AT 命令和 LCP/IPCP 协商会打印到 stderr。
 
 ### 3dfx Voodoo3（可选）
 
