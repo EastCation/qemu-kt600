@@ -72,6 +72,741 @@ index f99692b54c..c880469f08 100644
    if (Info->TotalMemoryKb > 1024) {
      Info->ExtendedMemoryKb = Info->TotalMemoryKb - 1024;
    }
+diff --git a/MoeRainPkg/Voodoo3GopDxe/Voodoo3GopDxe.c b/MoeRainPkg/Voodoo3GopDxe/Voodoo3GopDxe.c
+new file mode 100644
+index 0000000000..4554efe542
+--- /dev/null
++++ b/MoeRainPkg/Voodoo3GopDxe/Voodoo3GopDxe.c
+@@ -0,0 +1,686 @@
++/** @file
++  Minimal UEFI Graphics Output Protocol driver for the emulated 3dfx
++  Voodoo3/Banshee (QEMU "voodoo3-vga").
++
++  The QEMU Voodoo3 model exposes the native Banshee/Voodoo3 register set:
++  BAR0 is the 32 MiB register window and BAR1 is the 32 MiB linear
++  framebuffer (16 MiB of SGRAM, mirrored).  Unlike QEMU's standard VGA
++  devices it has no Bochs VBE interface, so OvmfPkg/QemuVideoDxe cannot
++  drive it.  This driver programs the video processor directly for a
++  linear 32 bpp desktop and installs GOP on the PCI handle.
++
++  Register model reference: hw/display/voodoo3.c in the kt600 QEMU tree,
++  which is a port of 86Box vid_voodoo_banshee.c.
++
++  SPDX-License-Identifier: BSD-2-Clause-Patent
++**/
++
++#include <Uefi.h>
++
++#include <Library/BaseLib.h>
++#include <Library/BaseMemoryLib.h>
++#include <Library/DebugLib.h>
++#include <Library/FrameBufferBltLib.h>
++#include <Library/MemoryAllocationLib.h>
++#include <Library/UefiBootServicesTableLib.h>
++#include <Library/UefiDriverEntryPoint.h>
++#include <Library/UefiLib.h>
++
++#include <Protocol/ComponentName.h>
++#include <Protocol/ComponentName2.h>
++#include <Protocol/DriverBinding.h>
++#include <Protocol/GraphicsOutput.h>
++#include <Protocol/PciIo.h>
++
++#include <IndustryStandard/Acpi.h>
++#include <IndustryStandard/Pci.h>
++
++#define VOODOO3_VENDOR_ID          0x121A
++#define VOODOO3_DEVICE_ID          0x0005
++#define BANSHEE_DEVICE_ID          0x0003
++
++#define VOODOO3_GOP_SIGNATURE      SIGNATURE_32 ('V', '3', 'G', 'P')
++
++//
++// BAR0 register offsets (Banshee ext register window).
++//
++#define V3_REG_MISC_INIT0          0x10
++#define V3_REG_MISC_INIT1          0x14
++#define V3_REG_MAX_RGB_DELTA       0x58
++#define V3_REG_VID_PROC_CFG        0x5C
++#define V3_REG_VID_SCREEN_SIZE     0x98
++#define V3_REG_DESKTOP_START_ADDR  0xE4
++#define V3_REG_DESKTOP_STRIDE      0xE8
++
++#define V3_VID_PROC_ENABLE         0x00000001u
++#define V3_DESKTOP_PIX_FMT_32BPP   (3u << 18)
++
++#define V3_BAR_MMIO                0
++#define V3_BAR_LFB                 1
++
++typedef struct {
++  UINT32    Width;
++  UINT32    Height;
++} VOODOO3_GOP_MODE;
++
++STATIC CONST VOODOO3_GOP_MODE  mVoodoo3GopModes[] = {
++  { 640,  480  },
++  { 800,  600  },
++  { 1024, 768  },
++  { 1280, 1024 },
++  { 1600, 1200 },
++};
++
++#define VOODOO3_GOP_MODE_COUNT  (ARRAY_SIZE (mVoodoo3GopModes))
++
++typedef struct {
++  UINT32                                     Signature;
++  EFI_GRAPHICS_OUTPUT_PROTOCOL               Gop;
++  EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE          Mode;
++  EFI_GRAPHICS_OUTPUT_MODE_INFORMATION        Info;
++  EFI_PCI_IO_PROTOCOL                        *PciIo;
++  EFI_HANDLE                                 ControllerHandle;
++  VOID                                       *Mmio;
++  UINTN                                      MmioSize;
++  VOID                                       *FrameBuffer;
++  UINTN                                      FrameBufferSize;
++  VOID                                       *BltConfig;
++  UINTN                                      BltConfigSize;
++} VOODOO3_GOP_PRIVATE;
++
++#define VOODOO3_GOP_PRIVATE_FROM_THIS(a) \
++  CR (a, VOODOO3_GOP_PRIVATE, Gop, VOODOO3_GOP_SIGNATURE)
++
++STATIC EFI_DRIVER_BINDING_PROTOCOL  gVoodoo3GopDriverBinding;
++STATIC EFI_COMPONENT_NAME_PROTOCOL  gVoodoo3GopComponentName;
++STATIC EFI_COMPONENT_NAME2_PROTOCOL gVoodoo3GopComponentName2;
++
++STATIC
++VOID
++Voodoo3Write (
++  IN VOODOO3_GOP_PRIVATE  *Private,
++  IN UINT32               Register,
++  IN UINT32               Value
++  )
++{
++  *(volatile UINT32 *)((UINT8 *)Private->Mmio + Register) = Value;
++  MemoryFence ();
++}
++
++STATIC
++VOID
++Voodoo3ProgramMode (
++  IN VOODOO3_GOP_PRIVATE  *Private,
++  IN UINT32               Width,
++  IN UINT32               Height
++  )
++{
++  //
++  // Leave the VGA-compat path and the overlay/2D/3D engines alone: the
++  // desktop scanout is configured through the video processor registers.
++  //
++  Voodoo3Write (Private, V3_REG_VID_PROC_CFG, 0);
++  Voodoo3Write (Private, V3_REG_MISC_INIT0, 0);
++  Voodoo3Write (Private, V3_REG_MISC_INIT1, 0);
++  Voodoo3Write (Private, V3_REG_MAX_RGB_DELTA, 0);
++
++  Voodoo3Write (Private, V3_REG_DESKTOP_STRIDE, Width * 4);
++  Voodoo3Write (Private, V3_REG_DESKTOP_START_ADDR, 0);
++  Voodoo3Write (
++    Private,
++    V3_REG_VID_SCREEN_SIZE,
++    (Width & 0xFFFu) | ((Height & 0xFFFu) << 12)
++    );
++
++  Voodoo3Write (
++    Private,
++    V3_REG_VID_PROC_CFG,
++    V3_VID_PROC_ENABLE | V3_DESKTOP_PIX_FMT_32BPP
++    );
++
++  //
++  // Give the emulated display a moment to pick up the new geometry before
++  // the firmware starts writing pixels.  QEMU resizes its console surface
++  // from a bottom half, so an immediate full-screen Blt would otherwise be
++  // processed against the old surface size.
++  //
++  gBS->Stall (20000);
++}
++
++STATIC
++EFI_STATUS
++Voodoo3ConfigureBlt (
++  IN OUT VOODOO3_GOP_PRIVATE  *Private
++  )
++{
++  RETURN_STATUS  Status;
++
++  Status = FrameBufferBltConfigure (
++             Private->FrameBuffer,
++             &Private->Info,
++             Private->BltConfig,
++             &Private->BltConfigSize
++             );
++  if (Status == RETURN_BUFFER_TOO_SMALL) {
++    if (Private->BltConfig != NULL) {
++      FreePool (Private->BltConfig);
++    }
++
++    Private->BltConfig = AllocatePool (Private->BltConfigSize);
++    if (Private->BltConfig == NULL) {
++      return EFI_OUT_OF_RESOURCES;
++    }
++
++    Status = FrameBufferBltConfigure (
++               Private->FrameBuffer,
++               &Private->Info,
++               Private->BltConfig,
++               &Private->BltConfigSize
++               );
++  }
++
++  return RETURN_ERROR (Status) ? EFI_DEVICE_ERROR : EFI_SUCCESS;
++}
++
++STATIC
++VOID
++Voodoo3FillModeInfo (
++  IN  UINT32                                Width,
++  IN  UINT32                                Height,
++  OUT EFI_GRAPHICS_OUTPUT_MODE_INFORMATION  *Info
++  )
++{
++  ZeroMem (Info, sizeof (*Info));
++  Info->Version               = 0;
++  Info->HorizontalResolution  = Width;
++  Info->VerticalResolution    = Height;
++  Info->PixelFormat           = PixelBlueGreenRedReserved8BitPerColor;
++  Info->PixelsPerScanLine     = Width;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++Voodoo3GopQueryMode (
++  IN  EFI_GRAPHICS_OUTPUT_PROTOCOL          *This,
++  IN  UINT32                                ModeNumber,
++  OUT UINTN                                 *SizeOfInfo,
++  OUT EFI_GRAPHICS_OUTPUT_MODE_INFORMATION  **Info
++  )
++{
++  VOODOO3_GOP_PRIVATE                   *Private;
++  EFI_GRAPHICS_OUTPUT_MODE_INFORMATION  *ModeInfo;
++
++  Private = VOODOO3_GOP_PRIVATE_FROM_THIS (This);
++
++  if (ModeNumber >= VOODOO3_GOP_MODE_COUNT) {
++    return EFI_INVALID_PARAMETER;
++  }
++
++  ModeInfo = AllocatePool (sizeof (*ModeInfo));
++  if (ModeInfo == NULL) {
++    return EFI_OUT_OF_RESOURCES;
++  }
++
++  Voodoo3FillModeInfo (
++    mVoodoo3GopModes[ModeNumber].Width,
++    mVoodoo3GopModes[ModeNumber].Height,
++    ModeInfo
++    );
++
++  *SizeOfInfo = sizeof (*ModeInfo);
++  *Info       = ModeInfo;
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++Voodoo3GopSetMode (
++  IN EFI_GRAPHICS_OUTPUT_PROTOCOL  *This,
++  IN UINT32                        ModeNumber
++  )
++{
++  VOODOO3_GOP_PRIVATE                    *Private;
++  EFI_GRAPHICS_OUTPUT_BLT_PIXEL          Black;
++  EFI_STATUS                             Status;
++  UINT32                                 Width;
++  UINT32                                 Height;
++
++  Private = VOODOO3_GOP_PRIVATE_FROM_THIS (This);
++
++  if (ModeNumber >= VOODOO3_GOP_MODE_COUNT) {
++    return EFI_UNSUPPORTED;
++  }
++
++  Width  = mVoodoo3GopModes[ModeNumber].Width;
++  Height = mVoodoo3GopModes[ModeNumber].Height;
++
++  Voodoo3ProgramMode (Private, Width, Height);
++
++  Private->Mode.Mode       = ModeNumber;
++  Private->Mode.SizeOfInfo = sizeof (Private->Info);
++  Voodoo3FillModeInfo (Width, Height, Private->Mode.Info);
++  Private->Mode.FrameBufferBase = (EFI_PHYSICAL_ADDRESS)(UINTN)Private->FrameBuffer;
++  Private->Mode.FrameBufferSize = EFI_PAGES_TO_SIZE (
++                                    EFI_SIZE_TO_PAGES ((UINTN)Width * Height * 4)
++                                    );
++
++  Status = Voodoo3ConfigureBlt (Private);
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  ZeroMem (&Black, sizeof (Black));
++  Status = FrameBufferBlt (
++             Private->BltConfig,
++             &Black,
++             EfiBltVideoFill,
++             0,
++             0,
++             0,
++             0,
++             Width,
++             Height,
++             0
++             );
++  if (RETURN_ERROR (Status)) {
++    return EFI_DEVICE_ERROR;
++  }
++
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++Voodoo3GopBlt (
++  IN EFI_GRAPHICS_OUTPUT_PROTOCOL       *This,
++  IN EFI_GRAPHICS_OUTPUT_BLT_PIXEL      *BltBuffer  OPTIONAL,
++  IN EFI_GRAPHICS_OUTPUT_BLT_OPERATION  BltOperation,
++  IN UINTN                              SourceX,
++  IN UINTN                              SourceY,
++  IN UINTN                              DestinationX,
++  IN UINTN                              DestinationY,
++  IN UINTN                              Width,
++  IN UINTN                              Height,
++  IN UINTN                              Delta
++  )
++{
++  VOODOO3_GOP_PRIVATE  *Private;
++  EFI_TPL              OriginalTpl;
++  RETURN_STATUS        Status;
++
++  Private = VOODOO3_GOP_PRIVATE_FROM_THIS (This);
++
++  switch (BltOperation) {
++    case EfiBltVideoToBltBuffer:
++    case EfiBltBufferToVideo:
++    case EfiBltVideoFill:
++    case EfiBltVideoToVideo:
++      break;
++    default:
++      return EFI_INVALID_PARAMETER;
++  }
++
++  OriginalTpl = gBS->RaiseTPL (TPL_NOTIFY);
++  Status      = FrameBufferBlt (
++                  Private->BltConfig,
++                  BltBuffer,
++                  BltOperation,
++                  SourceX,
++                  SourceY,
++                  DestinationX,
++                  DestinationY,
++                  Width,
++                  Height,
++                  Delta
++                  );
++  gBS->RestoreTPL (OriginalTpl);
++
++  return RETURN_ERROR (Status) ? EFI_INVALID_PARAMETER : EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++Voodoo3GopDriverBindingSupported (
++  IN EFI_DRIVER_BINDING_PROTOCOL  *This,
++  IN EFI_HANDLE                   ControllerHandle,
++  IN EFI_DEVICE_PATH_PROTOCOL     *RemainingDevicePath OPTIONAL
++  )
++{
++  EFI_STATUS           Status;
++  EFI_PCI_IO_PROTOCOL  *PciIo;
++  UINT16               VendorId;
++  UINT16               DeviceId;
++
++  Status = gBS->OpenProtocol (
++                  ControllerHandle,
++                  &gEfiPciIoProtocolGuid,
++                  (VOID **)&PciIo,
++                  This->DriverBindingHandle,
++                  ControllerHandle,
++                  EFI_OPEN_PROTOCOL_GET_PROTOCOL
++                  );
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  Status = PciIo->Pci.Read (
++                        PciIo,
++                        EfiPciIoWidthUint16,
++                        PCI_VENDOR_ID_OFFSET,
++                        1,
++                        &VendorId
++                        );
++  if (EFI_ERROR (Status)) {
++    return EFI_UNSUPPORTED;
++  }
++
++  Status = PciIo->Pci.Read (
++                        PciIo,
++                        EfiPciIoWidthUint16,
++                        PCI_DEVICE_ID_OFFSET,
++                        1,
++                        &DeviceId
++                        );
++  if (EFI_ERROR (Status)) {
++    return EFI_UNSUPPORTED;
++  }
++
++  if ((VendorId != VOODOO3_VENDOR_ID) ||
++      ((DeviceId != VOODOO3_DEVICE_ID) && (DeviceId != BANSHEE_DEVICE_ID)))
++  {
++    return EFI_UNSUPPORTED;
++  }
++
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++Voodoo3GetBar (
++  IN  EFI_PCI_IO_PROTOCOL  *PciIo,
++  IN  UINT8                BarIndex,
++  OUT UINT64               *Base,
++  OUT UINT64               *Length
++  )
++{
++  EFI_STATUS                       Status;
++  EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR *Descriptor;
++
++  Descriptor = NULL;
++  Status     = PciIo->GetBarAttributes (PciIo, BarIndex, NULL, (VOID **)&Descriptor);
++  if (EFI_ERROR (Status) || (Descriptor == NULL)) {
++    return EFI_DEVICE_ERROR;
++  }
++
++  *Base   = Descriptor->AddrRangeMin;
++  *Length = Descriptor->AddrLen;
++  FreePool (Descriptor);
++  return EFI_SUCCESS;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++Voodoo3GopDriverBindingStart (
++  IN EFI_DRIVER_BINDING_PROTOCOL  *This,
++  IN EFI_HANDLE                   ControllerHandle,
++  IN EFI_DEVICE_PATH_PROTOCOL     *RemainingDevicePath OPTIONAL
++  )
++{
++  EFI_STATUS           Status;
++  EFI_PCI_IO_PROTOCOL  *PciIo;
++  VOODOO3_GOP_PRIVATE  *Private;
++  UINT64               MmioBase;
++  UINT64               MmioLength;
++  UINT64               FbBase;
++  UINT64               FbLength;
++
++  Status = gBS->OpenProtocol (
++                  ControllerHandle,
++                  &gEfiPciIoProtocolGuid,
++                  (VOID **)&PciIo,
++                  This->DriverBindingHandle,
++                  ControllerHandle,
++                  EFI_OPEN_PROTOCOL_BY_DRIVER
++                  );
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  Private = AllocateZeroPool (sizeof (*Private));
++  if (Private == NULL) {
++    Status = EFI_OUT_OF_RESOURCES;
++    goto ErrorClose;
++  }
++
++  Private->Signature        = VOODOO3_GOP_SIGNATURE;
++  Private->PciIo            = PciIo;
++  Private->ControllerHandle = ControllerHandle;
++
++  Status = PciIo->Attributes (
++                    PciIo,
++                    EfiPciIoAttributeOperationEnable,
++                    EFI_PCI_IO_ATTRIBUTE_MEMORY | EFI_PCI_IO_ATTRIBUTE_IO,
++                    NULL
++                    );
++  if (EFI_ERROR (Status)) {
++    goto ErrorFree;
++  }
++
++  Status = Voodoo3GetBar (PciIo, V3_BAR_MMIO, &MmioBase, &MmioLength);
++  if (EFI_ERROR (Status)) {
++    goto ErrorFree;
++  }
++
++  Status = Voodoo3GetBar (PciIo, V3_BAR_LFB, &FbBase, &FbLength);
++  if (EFI_ERROR (Status)) {
++    goto ErrorFree;
++  }
++
++  if ((MmioLength < 0x100) || (FbLength < 4 * 1024 * 1024)) {
++    Status = EFI_DEVICE_ERROR;
++    goto ErrorFree;
++  }
++
++  Private->Mmio            = (VOID *)(UINTN)MmioBase;
++  Private->MmioSize        = (UINTN)MmioLength;
++  Private->FrameBuffer     = (VOID *)(UINTN)FbBase;
++  Private->FrameBufferSize = (UINTN)FbLength;
++
++  Private->Gop.QueryMode = Voodoo3GopQueryMode;
++  Private->Gop.SetMode   = Voodoo3GopSetMode;
++  Private->Gop.Blt       = Voodoo3GopBlt;
++  Private->Gop.Mode      = &Private->Mode;
++
++  Private->Mode.MaxMode    = VOODOO3_GOP_MODE_COUNT;
++  Private->Mode.Mode       = 0;
++  Private->Mode.Info       = &Private->Info;
++  Private->Mode.SizeOfInfo = sizeof (Private->Info);
++  Voodoo3FillModeInfo (
++    mVoodoo3GopModes[0].Width,
++    mVoodoo3GopModes[0].Height,
++    Private->Mode.Info
++    );
++
++  Status = Voodoo3GopSetMode (&Private->Gop, 0);
++  if (EFI_ERROR (Status)) {
++    goto ErrorFree;
++  }
++
++  Status = gBS->InstallMultipleProtocolInterfaces (
++                  &ControllerHandle,
++                  &gEfiGraphicsOutputProtocolGuid,
++                  &Private->Gop,
++                  NULL
++                  );
++  if (EFI_ERROR (Status)) {
++    goto ErrorFree;
++  }
++
++  return EFI_SUCCESS;
++
++ErrorFree:
++  if (Private->BltConfig != NULL) {
++    FreePool (Private->BltConfig);
++  }
++
++  FreePool (Private);
++
++ErrorClose:
++  gBS->CloseProtocol (
++         ControllerHandle,
++         &gEfiPciIoProtocolGuid,
++         This->DriverBindingHandle,
++         ControllerHandle
++         );
++  return Status;
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++Voodoo3GopDriverBindingStop (
++  IN EFI_DRIVER_BINDING_PROTOCOL  *This,
++  IN EFI_HANDLE                   ControllerHandle,
++  IN UINTN                        NumberOfChildren,
++  IN EFI_HANDLE                   *ChildHandleBuffer OPTIONAL
++  )
++{
++  EFI_STATUS                    Status;
++  EFI_GRAPHICS_OUTPUT_PROTOCOL  *Gop;
++  VOODOO3_GOP_PRIVATE           *Private;
++
++  Status = gBS->OpenProtocol (
++                  ControllerHandle,
++                  &gEfiGraphicsOutputProtocolGuid,
++                  (VOID **)&Gop,
++                  This->DriverBindingHandle,
++                  ControllerHandle,
++                  EFI_OPEN_PROTOCOL_GET_PROTOCOL
++                  );
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  Private = VOODOO3_GOP_PRIVATE_FROM_THIS (Gop);
++
++  Status = gBS->UninstallProtocolInterface (
++                  ControllerHandle,
++                  &gEfiGraphicsOutputProtocolGuid,
++                  &Private->Gop
++                  );
++  if (EFI_ERROR (Status)) {
++    return Status;
++  }
++
++  gBS->CloseProtocol (
++         ControllerHandle,
++         &gEfiPciIoProtocolGuid,
++         This->DriverBindingHandle,
++         ControllerHandle
++         );
++
++  if (Private->BltConfig != NULL) {
++    FreePool (Private->BltConfig);
++  }
++
++  FreePool (Private);
++  return EFI_SUCCESS;
++}
++
++//
++// Component Name
++//
++STATIC EFI_UNICODE_STRING_TABLE  mDriverNameTable[] = {
++  { "eng;en", (CHAR16 *)L"3dfx Voodoo3 Graphics Output Driver" },
++  { NULL,     NULL                                           }
++};
++
++STATIC EFI_UNICODE_STRING_TABLE  mControllerNameTable[] = {
++  { "eng;en", (CHAR16 *)L"3dfx Voodoo3 (QEMU)" },
++  { NULL,     NULL                             }
++};
++
++STATIC
++EFI_STATUS
++EFIAPI
++Voodoo3GopComponentNameGetDriverName (
++  IN  EFI_COMPONENT_NAME_PROTOCOL  *This,
++  IN  CHAR8                        *Language,
++  OUT CHAR16                       **DriverName
++  )
++{
++  return LookupUnicodeString2 (
++           Language,
++           This->SupportedLanguages,
++           mDriverNameTable,
++           DriverName,
++           (BOOLEAN)(This == &gVoodoo3GopComponentName)
++           );
++}
++
++STATIC
++EFI_STATUS
++EFIAPI
++Voodoo3GopComponentNameGetControllerName (
++  IN  EFI_COMPONENT_NAME_PROTOCOL  *This,
++  IN  EFI_HANDLE                   ControllerHandle,
++  IN  EFI_HANDLE                   ChildHandle OPTIONAL,
++  IN  CHAR8                        *Language,
++  OUT CHAR16                       **ControllerName
++  )
++{
++  if (ChildHandle != NULL) {
++    return EFI_UNSUPPORTED;
++  }
++
++  return LookupUnicodeString2 (
++           Language,
++           This->SupportedLanguages,
++           mControllerNameTable,
++           ControllerName,
++           (BOOLEAN)(This == &gVoodoo3GopComponentName)
++           );
++}
++
++STATIC EFI_COMPONENT_NAME_PROTOCOL  gVoodoo3GopComponentName = {
++  Voodoo3GopComponentNameGetDriverName,
++  Voodoo3GopComponentNameGetControllerName,
++  "eng"
++};
++
++STATIC EFI_COMPONENT_NAME2_PROTOCOL  gVoodoo3GopComponentName2 = {
++  (EFI_COMPONENT_NAME2_GET_DRIVER_NAME)Voodoo3GopComponentNameGetDriverName,
++  (EFI_COMPONENT_NAME2_GET_CONTROLLER_NAME)Voodoo3GopComponentNameGetControllerName,
++  "en"
++};
++
++STATIC EFI_DRIVER_BINDING_PROTOCOL  gVoodoo3GopDriverBinding = {
++  Voodoo3GopDriverBindingSupported,
++  Voodoo3GopDriverBindingStart,
++  Voodoo3GopDriverBindingStop,
++  0x10,
++  NULL,
++  NULL
++};
++
++EFI_STATUS
++EFIAPI
++Voodoo3GopDxeEntry (
++  IN EFI_HANDLE        ImageHandle,
++  IN EFI_SYSTEM_TABLE  *SystemTable
++  )
++{
++  return EfiLibInstallDriverBindingComponentName2 (
++           ImageHandle,
++           SystemTable,
++           &gVoodoo3GopDriverBinding,
++           ImageHandle,
++           &gVoodoo3GopComponentName,
++           &gVoodoo3GopComponentName2
++           );
++}
+diff --git a/MoeRainPkg/Voodoo3GopDxe/Voodoo3GopDxe.inf b/MoeRainPkg/Voodoo3GopDxe/Voodoo3GopDxe.inf
+new file mode 100644
+index 0000000000..b6c337ce92
+--- /dev/null
++++ b/MoeRainPkg/Voodoo3GopDxe/Voodoo3GopDxe.inf
+@@ -0,0 +1,37 @@
++## @file
++#  UEFI GOP driver for the emulated 3dfx Voodoo3/Banshee.
++#
++#  SPDX-License-Identifier: BSD-2-Clause-Patent
++##
++
++[Defines]
++  INF_VERSION                    = 0x00010005
++  BASE_NAME                      = Voodoo3GopDxe
++  FILE_GUID                      = 6F0E4A52-3B7D-4C41-9E58-2D6A1F0B7C93
++  MODULE_TYPE                    = UEFI_DRIVER
++  VERSION_STRING                 = 1.0
++  ENTRY_POINT                    = Voodoo3GopDxeEntry
++
++[Sources]
++  Voodoo3GopDxe.c
++
++[Packages]
++  MdePkg/MdePkg.dec
++  MdeModulePkg/MdeModulePkg.dec
++
++[LibraryClasses]
++  BaseLib
++  BaseMemoryLib
++  DebugLib
++  FrameBufferBltLib
++  MemoryAllocationLib
++  UefiBootServicesTableLib
++  UefiDriverEntryPoint
++  UefiLib
++
++[Protocols]
++  gEfiPciIoProtocolGuid
++  gEfiGraphicsOutputProtocolGuid
++  gEfiDriverBindingProtocolGuid
++  gEfiComponentNameProtocolGuid
++  gEfiComponentName2ProtocolGuid
 diff --git a/OvmfPkg/Bhyve/AcpiPlatformDxe/AcpiPlatformDxe.inf b/OvmfPkg/Bhyve/AcpiPlatformDxe/AcpiPlatformDxe.inf
 index b82a61a25a..2e228d815b 100644
 --- a/OvmfPkg/Bhyve/AcpiPlatformDxe/AcpiPlatformDxe.inf
@@ -500,6 +1235,99 @@ index 0000000000..ae5f5eb03e
 +    add     eax, [esp + 16]
 +    jmp     eax
 +
+diff --git a/OvmfPkg/Library/LoadLinuxLib/JumpToKernel.nasm b/OvmfPkg/Library/LoadLinuxLib/JumpToKernel.nasm
+deleted file mode 100644
+index 6e37f21db0..0000000000
+--- a/OvmfPkg/Library/LoadLinuxLib/JumpToKernel.nasm
++++ /dev/null
+@@ -1,87 +0,0 @@
+-;------------------------------------------------------------------------------
+-;
+-; Copyright (c) 2006 - 2013, Intel Corporation. All rights reserved.<BR>
+-;
+-; SPDX-License-Identifier: BSD-2-Clause-Patent
+-;
+-;------------------------------------------------------------------------------
+-
+-  DEFAULT REL
+-  SECTION .text
+-
+-;------------------------------------------------------------------------------
+-; VOID
+-; EFIAPI
+-; JumpToKernel (
+-;   VOID *KernelStart,         // rcx
+-;   VOID *KernelBootParams     // rdx
+-;   );
+-;------------------------------------------------------------------------------
+-global ASM_PFX(JumpToKernel)
+-ASM_PFX(JumpToKernel):
+-
+-    ; Set up for executing kernel. BP in %esi, entry point on the stack
+-    ; (64-bit when the 'ret' will use it as 32-bit, but we're little-endian)
+-    mov    rsi, rdx
+-    push   rcx
+-
+-    ; Jump into the compatibility mode CS
+-    push    0x10
+-    lea     rax, [.0]
+-    push    rax
+-    DB 0x48, 0xcb                      ; retfq
+-
+-.0:
+-    ; Now in compatibility mode.
+-
+-    DB 0xb8, 0x18, 0x0, 0x0, 0x0    ; movl    $0x18, %eax
+-    DB 0x8e, 0xd8                      ; movl    %eax, %ds
+-    DB 0x8e, 0xc0                      ; movl    %eax, %es
+-    DB 0x8e, 0xe0                      ; movl    %eax, %fs
+-    DB 0x8e, 0xe8                      ; movl    %eax, %gs
+-    DB 0x8e, 0xd0                      ; movl    %eax, %ss
+-
+-    ; Disable paging
+-    DB 0xf, 0x20, 0xc0                ; movl    %cr0, %eax
+-    DB 0xf, 0xba, 0xf8, 0x1f          ; btcl    $31, %eax
+-    DB 0xf, 0x22, 0xc0                ; movl    %eax, %cr0
+-
+-    ; Disable long mode in EFER
+-    DB 0xb9, 0x80, 0x0, 0x0, 0xc0    ; movl    $0x0c0000080, %ecx
+-    DB 0xf, 0x32                      ; rdmsr
+-    DB 0xf, 0xba, 0xf8, 0x8          ; btcl    $8, %eax
+-    DB 0xf, 0x30                      ; wrmsr
+-
+-    ; Disable PAE
+-    DB 0xf, 0x20, 0xe0                ; movl    %cr4, %eax
+-    DB 0xf, 0xba, 0xf8, 0x5          ; btcl    $5, %eax
+-    DB 0xf, 0x22, 0xe0                ; movl    %eax, %cr4
+-
+-    DB 0x31, 0xed                      ; xor     %ebp, %ebp
+-    DB 0x31, 0xff                      ; xor     %edi, %edi
+-    DB 0x31, 0xdb                      ; xor     %ebx, %ebx
+-    DB 0xc3                            ; ret
+-
+-;------------------------------------------------------------------------------
+-; VOID
+-; EFIAPI
+-; JumpToUefiKernel (
+-;   EFI_HANDLE ImageHandle,        // rcx
+-;   EFI_SYSTEM_TABLE *SystemTable, // rdx
+-;   VOID *KernelBootParams         // r8
+-;   VOID *KernelStart,             // r9
+-;   );
+-;------------------------------------------------------------------------------
+-global ASM_PFX(JumpToUefiKernel)
+-ASM_PFX(JumpToUefiKernel):
+-
+-    mov     rdi, rcx
+-    mov     rsi, rdx
+-    mov     rdx, r8
+-    xor     rax, rax
+-    mov     eax, [r8 + 0x264]
+-    add     r9, rax
+-    add     r9, 0x200
+-    call    r9
+-    ret
+-
 diff --git a/OvmfPkg/Library/LoadLinuxLib/Linux.c b/OvmfPkg/Library/LoadLinuxLib/Linux.c
 index 0e95c26837..0bc8e156d7 100644
 --- a/OvmfPkg/Library/LoadLinuxLib/Linux.c
@@ -556,10 +1384,6 @@ index 5a457b31c4..cc643373ea 100644
  
  [Packages]
    MdePkg/MdePkg.dec
-diff --git a/OvmfPkg/Library/LoadLinuxLib/JumpToKernel.nasm b/OvmfPkg/Library/LoadLinuxLib/X64/JumpToKernel.nasm
-similarity index 100%
-rename from OvmfPkg/Library/LoadLinuxLib/JumpToKernel.nasm
-rename to OvmfPkg/Library/LoadLinuxLib/X64/JumpToKernel.nasm
 diff --git a/OvmfPkg/Library/NestedInterruptTplLib/Iret.c b/OvmfPkg/Library/NestedInterruptTplLib/Iret.c
 index 4ab274d69b..f6b2c51b6c 100644
 --- a/OvmfPkg/Library/NestedInterruptTplLib/Iret.c
@@ -1041,10 +1865,10 @@ index 950b92184f..dedb5a159b 100644
 +  gEfiXenInfoGuid
 diff --git a/OvmfPkg/OvmfPkgIa32.dsc b/OvmfPkg/OvmfPkgIa32.dsc
 new file mode 100644
-index 0000000000..0abaf32a1d
+index 0000000000..5e7e92e3d1
 --- /dev/null
 +++ b/OvmfPkg/OvmfPkgIa32.dsc
-@@ -0,0 +1,938 @@
+@@ -0,0 +1,939 @@
 +## @file
 +#  EFI/Framework Open Virtual Machine Firmware (OVMF) platform
 +#
@@ -1856,6 +2680,7 @@ index 0000000000..0abaf32a1d
 +  MdeModulePkg/Universal/DisplayEngineDxe/DisplayEngineDxe.inf
 +
 +  OvmfPkg/QemuVideoDxe/QemuVideoDxe.inf
++  MoeRainPkg/Voodoo3GopDxe/Voodoo3GopDxe.inf
 +  OvmfPkg/QemuRamfbDxe/QemuRamfbDxe.inf
 +  OvmfPkg/VirtioGpuDxe/VirtioGpu.inf
 +  OvmfPkg/VirtHstiDxe/VirtHstiDxe.inf
@@ -1985,10 +2810,10 @@ index 0000000000..0abaf32a1d
 +!endif
 diff --git a/OvmfPkg/OvmfPkgIa32.fdf b/OvmfPkg/OvmfPkgIa32.fdf
 new file mode 100644
-index 0000000000..eceeddba47
+index 0000000000..c70d329d20
 --- /dev/null
 +++ b/OvmfPkg/OvmfPkgIa32.fdf
-@@ -0,0 +1,495 @@
+@@ -0,0 +1,496 @@
 +## @file
 +#  Open Virtual Machine Firmware: FDF
 +#
@@ -2299,6 +3124,7 @@ index 0000000000..eceeddba47
 +INF  MdeModulePkg/Bus/Usb/UsbMassStorageDxe/UsbMassStorageDxe.inf
 +
 +INF  OvmfPkg/QemuVideoDxe/QemuVideoDxe.inf
++INF  MoeRainPkg/Voodoo3GopDxe/Voodoo3GopDxe.inf
 +INF  OvmfPkg/QemuRamfbDxe/QemuRamfbDxe.inf
 +INF  OvmfPkg/VirtioGpuDxe/VirtioGpu.inf
 +INF  OvmfPkg/PlatformDxe/Platform.inf

@@ -1,3 +1,31 @@
+MoeRain C-KT600L — QEMU `kt600` v0.4.0
+========================================
+
+Fourth public snapshot. Adds a native UEFI GOP driver for the emulated
+3dfx Voodoo3, so the 32-bit OVMF firmware can drive it directly instead
+of relying on a legacy VGA BIOS.
+
+新增（v0.4.0）
+--------------
+
+- **3dfx Voodoo3 UEFI GOP 驱动**：新增 `MoeRainPkg/Voodoo3GopDxe`：
+  - 编入 `OVMF-IA32.fd`，匹配 PCI `121a:0005`（Voodoo3）和
+    `121a:0003`（Banshee），在 PCI 句柄上安装
+    `EFI_GRAPHICS_OUTPUT_PROTOCOL`。
+  - 直接操作 Banshee/Voodoo3 原生寄存器设置 32bpp 线性桌面，支持
+    640×480、800×600、1024×768、1280×1024、1600×1200。
+  - 基于 EDK2 `FrameBufferBltLib` 实现 Blt / VideoFill；UEFI 控制台、
+    Boot Manager、Shell 和 32 位 Linux EFI 均可正常显示。
+  - 使用 `-vga none -device voodoo3-vga` 即可，**不需要** Voodoo3 的
+    VGA BIOS（`3k12sd.rom`）；`-vga std` 仍由原来的 `QemuVideoDxe`
+    驱动。
+  - 已验证：MoeRain POST 画面（800×600）、UEFI Shell、Alpine Linux
+    3.20 i686 启动到登录提示符。
+- `edk2-kt600-ia32.patch` 更新：加入 `MoeRainPkg/Voodoo3GopDxe`，并在
+  `OvmfPkgIa32.dsc` / `.fdf` 中注册。
+- `OVMF-IA32.fd` 重新构建（4 MB）；`kt600-runtime-win64.zip` 同步更新
+  固件与 README（新增 Voodoo3 UEFI 用法）。
+
 MoeRain C-KT600L — QEMU `kt600` v0.3.0
 ========================================
 

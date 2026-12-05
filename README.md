@@ -24,8 +24,8 @@
 | 串口 ×2 / 并口 / 软驱 | ✅ 已验证 |
 | 拨号调制解调器（`hayes-modem`，内置 Slirp） | ✅ Windows 2000 拨 `0` 成功；Linux `pppd` 已验证 |
 | MPU-401 MIDI（`mpu401`，宿主 WinMM 输出） | ✅ 复位 / UART / running status / SysEx 已测，MIDI 消息已送达宿主设备 |
-| 3dfx Voodoo3 PCI（可选） | ✅ XP 安装界面 / VGA 文本已实测 |
-| 32 位 UEFI 固件（OVMF IA32 + MoeRain 开机画面） | ✅ UEFI Shell、Alpine 3.20 i686、S5 关机已验证；XP/2000 不支持 UEFI |
+| 3dfx Voodoo3 PCI（可选） | ✅ XP 安装界面 / VGA 文本 / UEFI GOP 已实测 |
+| 32 位 UEFI 固件（OVMF IA32 + MoeRain 开机画面 + Voodoo3 GOP） | ✅ UEFI Shell、Alpine 3.20 i686、Voodoo3 显示、S5 关机已验证；XP/2000 不支持 UEFI |
 | 真实主板 BIOS 直接启动 | ❌ 不可用（见“已知限制”） |
 
 ## 硬件与设备树
@@ -107,6 +107,9 @@ build -a IA32 -t GCC -b RELEASE -p OvmfPkg/OvmfPkgIa32.dsc -D FD_SIZE_4MB
 补丁内容：
 - 恢复 `OvmfPkgIa32.dsc` / `.fdf` 及 IA32 相关源文件（上游已移除 IA32 OVMF）。
 - 加入 `MoeRainPkg/BootSplashDxe`（Award/AMI 风格 POST 画面、CPU/内存/IDE/PCI 信息）。
+- 加入 `MoeRainPkg/Voodoo3GopDxe`：3dfx Voodoo3/Banshee 的原生 UEFI GOP
+  驱动（直接设置 32bpp 桌面模式，不依赖 VGA BIOS），在 `OvmfPkgIa32.dsc`
+  和 `.fdf` 中注册。
 - OVMF 识别 KT600 `1106:3189`：VIA PM base `0x4000`、ACPI 定时器、复位/关机、
   VT8237 PIRQ 路由。
 - 修复 IA32 `CpuMp.c` 中 `AllocatePages` 的 8 字节写越界（栈上返回地址被清零）。
@@ -148,12 +151,25 @@ qemu-system-x86_64 \
   -cdrom alpine-x86.iso
 ```
 
+若使用 Voodoo3，把 `-vga std` 换成 `-vga none -device voodoo3-vga`：
+
+```bash
+qemu-system-x86_64 \
+  -M kt600 -bios OVMF-IA32.fd -m 512 \
+  -vga none -device voodoo3-vga \
+  -cdrom alpine-x86.iso
+```
+
 - 固件启动时显示 MoeRain 的 Award/AMI 风格 POST 画面；ESC 可进入
   UEFI Boot Manager，无启动设备时会停在 Boot Manager / UEFI Shell。
+- 固件内置 `MoeRainPkg/Voodoo3GopDxe`，UEFI 下无需 Voodoo3 的 VGA BIOS
+  （`3k12sd.rom`）；支持 640×480、800×600、1024×768、1280×1024、
+  1600×1200（32bpp）。
 - 仅支持 32 位 UEFI 系统。Windows XP / 2000 没有 UEFI 启动能力，请继续
   使用 `bios.bin`。
-- 已验证 Alpine Linux 3.20 i686 启动到登录提示符；UEFI Shell 下
-  `reset -s` 可经 VT8237 PM 正常关机。
+- 已验证 Alpine Linux 3.20 i686 启动到登录提示符（`-vga std` 与
+  `voodoo3-vga` 两条路径）；UEFI Shell 下 `reset -s` 可经 VT8237 PM
+  正常关机。
 
 ### 音频（AC'97 + SDL）
 
