@@ -1010,7 +1010,7 @@ index e27d8816e5..4438f88f3f 100644
      bool
      default y
 diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
-index 9855154349..1943ae5fde 100644
+index 9855154349..2600174ab3 100644
 --- a/hw/i386/acpi-build.c
 +++ b/hw/i386/acpi-build.c
 @@ -47,6 +47,7 @@
@@ -1040,7 +1040,7 @@ index 9855154349..1943ae5fde 100644
          /* w2k requires FADT(rev1) or it won't boot, keep PC compatible */
          pm->fadt.rev = 1;
          pm->cpu_hp_io_base = PIIX4_CPU_HOTPLUG_IO_BASE;
-@@ -620,6 +622,105 @@ static Aml *build_irq_status_method(void)
+@@ -620,6 +622,113 @@ static Aml *build_irq_status_method(void)
      return method;
  }
  
@@ -1062,7 +1062,15 @@ index 9855154349..1943ae5fde 100644
 +    Aml *dev;
 +    Aml *crs;
 +    Aml *method;
-+    uint32_t irqs[] = {5, 10, 11};
++    /*
++     * IRQ 5 is left out of the PCI link resources: it is the classic
++     * legacy IRQ for ISA sound cards / the MPU-401, and the machine
++     * creates the MPU-401 as a fixed-IRQ ISA device.  If the OS is
++     * allowed to route a PCI function (for example the VT8237 USB
++     * controller) to IRQ 5 as well, Windows reports a resource conflict
++     * because the ISA device cannot share interrupts.
++     */
++    uint32_t irqs[] = {10, 11};
 +
 +    dev = aml_device("%s", name);
 +    aml_append(dev, aml_name_decl("_HID", aml_eisaid("PNP0C0F")));
@@ -1146,7 +1154,7 @@ index 9855154349..1943ae5fde 100644
  static void build_piix4_pci0_int(Aml *table)
  {
      Aml *dev;
-@@ -860,6 +961,7 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
+@@ -860,6 +969,7 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
      Object *i440fx = object_resolve_type_unambiguous(TYPE_I440FX_PCI_HOST_BRIDGE,
                                                       NULL);
      Object *q35 = object_resolve_type_unambiguous(TYPE_Q35_HOST_DEVICE, NULL);
@@ -1154,7 +1162,7 @@ index 9855154349..1943ae5fde 100644
      CrsRangeEntry *entry;
      Aml *dsdt, *sb_scope, *scope, *dev, *method, *field, *pkg, *crs;
      CrsRangeSet crs_range_set;
-@@ -898,7 +1000,11 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
+@@ -898,7 +1008,11 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
          if (pm->pcihp_bridge_en || pm->pcihp_root_en) {
              build_acpi_pci_hotplug(dsdt, AML_SYSTEM_IO, pm->pcihp_io_base);
          }

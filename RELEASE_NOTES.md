@@ -1,3 +1,41 @@
+MoeRain C-KT600L — QEMU `kt600` v0.4.3
+========================================
+
+Follow-up snapshot. Legacy IRQ 5 is now reserved for the ISA MPU-401,
+so Windows can no longer route the VT8237 USB controller onto it.
+
+修复 / 变更（v0.4.3）
+---------------------
+
+- **修复 MPU-401 与 VIA USB 的 IRQ 5 冲突**：`kt600` 的 VT8237 PCI
+  链接（LNKA–LNKD）在 ACPI `_PRS` 中不再提供 IRQ 5，只保留 `10` 和
+  `11`。Windows 因此无法再通过 `_SRS` 把 USB（或其它 PCI 功能）路由
+  到 IRQ 5，IRQ 5 由固定 IRQ 的 ISA MPU-401 独占。
+  - 根因：`_PRS` 原先声明 `{5, 10, 11}`，而 `_SRS` 会接受 OS 写入的
+    任意 IRQ；即使默认 PIRQ 路由为 `10:10:11:11`，Windows 仍可选择 5。
+  - MPU-401 是 ISA 设备，无法与 PCI 设备共享中断，因此会报告资源冲突。
+  - 生成后的 DSDT 已确认 `_PRS` 只含 `{10, 11}`，不含 IRQ 5。
+  - 该改动只影响存在 VT8237 ISA 桥的 `kt600`；`pc` / `q35` 不受影响。
+- `qemu-kt600.patch` 更新（`hw/i386/acpi-build.c`）。
+- `kt600-runtime-win64.zip` 更新 QEMU 可执行文件。
+- `OVMF-IA32.fd`、`edk2-kt600-ia32.patch`、`qemu-voodoo3.patch`、
+  `seaawardbios-kt600.patch` 和 `bios.bin` 与 v0.4.2 相同。
+
+Assets
+------
+- `qemu-kt600.patch` - apply to QEMU **v11.2.0-rc3** (`f210851c08`).
+- `qemu-voodoo3.patch` - optional 3dfx Voodoo3/Banshee PCI device
+  (ported from 86Box, GPL-2.0-or-later). Adds `voodoo3` and `voodoo3-vga`.
+- `seaawardbios-kt600.patch` - apply to
+  [SeaAwardBIOS](https://github.com/EastCation/SeaAwardBIOS).
+- `edk2-kt600-ia32.patch` - apply to
+  [EastCation/moerain-ovmf](https://github.com/EastCation/moerain-ovmf)
+  (`moerain`, `55b2bd600e`) to build the 32-bit UEFI firmware.
+- `bios.bin` - prebuilt SeaAwardBIOS firmware (262144 bytes).
+- `OVMF-IA32.fd` - prebuilt 32-bit UEFI firmware (4 MB, with Voodoo3 GOP).
+- `kt600-runtime-win64.zip` - portable Windows runtime (~ 81 MB).
+- `SHA256SUMS.txt` - hashes of the assets above.
+
 MoeRain C-KT600L — QEMU `kt600` v0.4.2
 ========================================
 
