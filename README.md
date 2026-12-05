@@ -57,6 +57,27 @@ PIRQ[A-D] 默认路由为 `10:10:11:11`，使用外部 8259 + IOAPIC（`has-pic=
 qemu-system-x86_64 -M kt600 -accel whpx -cpu athlon-xp ...
 ```
 
+### 显示后端（SDL / GTK）
+
+本 fork 同时编入 **SDL** 与 **GTK** 两种显示后端，在没有 `-display`
+时默认选择 **SDL**（上游默认优先 GTK）。可以显式切换：
+
+```bash
+qemu-system-x86_64 -M kt600 -display gtk ...
+qemu-system-x86_64 -M kt600 -display sdl ...
+```
+
+- SDL 后端由 QEMU 定时器驱动：空闲 30 ms（约 33 fps），有输入事件时
+  10 ms。
+- GTK 后端按显示器刷新率设置定时器（60 Hz 约 16 ms，即 60 fps），
+  适合视频和 3D 游戏。
+- Windows 显示属性里看到的是 Voodoo3 模式的场频（60/70 Hz），并非
+  窗口实际呈现帧率；若在 SDL 下觉得画面不流畅，可换 `-display gtk`。
+
+Windows 构建若要包含 GTK，需要 MSYS2 的 `mingw-w64-x86_64-gtk3`
+（`pacman -S mingw-w64-x86_64-gtk3`）；未安装时 configure 会自动
+跳过 GTK，只保留 SDL。
+
 ## 构建
 
 ### 1. QEMU

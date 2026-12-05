@@ -1,3 +1,23 @@
+MoeRain C-KT600L — QEMU `kt600` v0.4.2
+========================================
+
+Follow-up snapshot. Both SDL and GTK display backends are now built in,
+with SDL selected by default.
+
+变更（v0.4.2）
+--------------
+
+- **同时编入 SDL 与 GTK 显示后端，默认改用 SDL**：没有 `-display` 时
+  优先 SDL（上游优先 GTK）；`-display gtk` 仍可显式使用。
+- **GTK 按显示器刷新率刷新**：60 Hz 屏幕上定时器约 16 ms/帧，即
+  60 fps；SDL 空闲时仍为 30 ms（约 33 fps），有输入事件时 10 ms。
+  这解释了“WHPX 下显示属性仍是 60/70 Hz、但画面只有约 31 fps”的
+  现象——瓶颈在 UI 呈现定时器，不在 WHPX，也不在 Voodoo3 设备模型。
+- `kt600-runtime-win64.zip` 新增 GTK3 运行库（`libgtk-3-0.dll`、
+  `libgdk-3-0.dll`、Pango/Cairo/gdk-pixbuf 等）；QEMU 可执行文件更新。
+- `qemu-kt600.patch` 更新：`ui/console.c` 调整默认显示后端顺序。
+- 音频后端仍默认 SDL（`-audio sdl`），与显示后端无关。
+
 MoeRain C-KT600L — QEMU `kt600` v0.4.1
 ========================================
 
