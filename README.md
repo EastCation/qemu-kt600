@@ -18,7 +18,7 @@
 | Alpine Linux 6.6 32 位启动 | ✅ 已验证（串口登录） |
 | ACPI（VIA PM / PIRQ） | ✅ 无 Error/Warning，link 10/10/11/11 |
 | PS/2 键盘 / 鼠标 | ✅ 已验证 |
-| SATA（VT6420，`sata_via` / `viamraid`） | ✅ Linux 链路 up；Windows `viamraid` 驱动正常启动（BAR5 为 I/O 空间，单盘可用） |
+| SATA（VT6420，`sata_via` / `viamraid`） | ✅ Linux 链路 up；Windows `viamraid` 驱动正常启动（BAR5 为 I/O 空间，单盘可用）；ReactOS 0.4.15 安装程序可进入 usetup |
 | USB 2.0（3×UHCI + 1×EHCI） | ✅ 4 个总线，设备枚举正常 |
 | AC'97 音频 | ✅ VIA WDM 驱动可安装、编解码器有实际寄存器活动（默认 `-audio sdl`） |
 | 串口 ×2 / 并口 / 软驱 | ✅ 已验证 |
@@ -317,7 +317,9 @@ qemu-system-x86_64 -M kt600 -bios bios.bin -m 512 \
   端口各占 128 字节），以便 `sata_via` 的 vt6420 驱动与 Windows `viamraid`
   驱动绑定。Windows 驱动用 `IN`/`OUT` 访问 SStatus/SControl，因此 BAR5 必须
   声明为 I/O 空间；若声明为 MMIO，`IN` 会读到 `0xff`（DET=0xf），驱动会
-  误判每个通道都有设备并最终以 Code 10 失败。
+  误判每个通道都有设备并最终以 Code 10 失败。两个 SATA 通道共享一条 PCI
+  INTx，机型复位时随 PIRQ 路由把 IRQ 10/11 设为电平触发（8259 ELCR），
+  与真实 BIOS 的行为一致。
 - **USB**：EHCI/UHCI companion 拓扑按 VT8237 组织，但控制器模型来自通用 EHCI/UHCI。
 - **MPU-401**：实现 UART 模式与 MIDI 输出，智能模式只处理常用的复位、
   UART 切换和版本查询；没有 MIDI IN，也没有宿主 MIDI 输入的转发。

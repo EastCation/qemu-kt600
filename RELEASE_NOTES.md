@@ -1,3 +1,42 @@
+MoeRain C-KT600L — QEMU `kt600` v0.4.4
+========================================
+
+Follow-up snapshot. PCI interrupts are now level triggered, which fixes
+SATA disks hanging the ReactOS 0.4.15 setup.
+
+修复 / 变更（v0.4.4）
+---------------------
+
+- **修复 VT6420 SATA 导致系统启动卡死**：`kt600` 在复位时把 PIRQ 使用的
+  IRQ 10/11 配置为电平触发（8259 ELCR），并把 VT6420 两个通道的中断
+  合并到同一条 PCI INTx。
+  - 根因：SeaAwardBIOS 与 ReactOS 都保持 PCI 中断为边沿触发；两个 SATA
+    通道共享同一条 INTx，空闲通道读状态时会把线路拉低，使另一通道
+    已挂起的中断边沿永久丢失。随后 CPU 停在 HAL 的 `sti; hlt` 空转。
+  - 验证：同一个 64 MB 磁盘镜像接 `sata.0` 或 `sata.1` 都能通过
+    `BOOT DRIVERS LOADED` 并进入 ReactOS usetup；不接 SATA 的配置
+    保持不变。
+- `qemu-kt600.patch` 更新（`hw/i386/kt600.c`、`hw/ide/via.c`、
+  `hw/intc/i8259.c`、`include/hw/intc/i8259.h`）。
+- `kt600-runtime-win64.zip` 更新 QEMU 可执行文件与 README。
+- `OVMF-IA32.fd`、`edk2-kt600-ia32.patch`、`qemu-voodoo3.patch`、
+  `seaawardbios-kt600.patch` 和 `bios.bin` 与 v0.4.3 相同。
+
+Assets
+------
+- `qemu-kt600.patch` - apply to QEMU **v11.2.0-rc3** (`f210851c08`).
+- `qemu-voodoo3.patch` - optional 3dfx Voodoo3/Banshee PCI device
+  (ported from 86Box, GPL-2.0-or-later). Adds `voodoo3` and `voodoo3-vga`.
+- `seaawardbios-kt600.patch` - apply to
+  [SeaAwardBIOS](https://github.com/EastCation/SeaAwardBIOS).
+- `edk2-kt600-ia32.patch` - apply to
+  [EastCation/moerain-ovmf](https://github.com/EastCation/moerain-ovmf)
+  (`moerain`, `55b2bd600e`) to build the 32-bit UEFI firmware.
+- `bios.bin` - prebuilt SeaAwardBIOS firmware (262144 bytes).
+- `OVMF-IA32.fd` - prebuilt 32-bit UEFI firmware (4 MB, with Voodoo3 GOP).
+- `kt600-runtime-win64.zip` - portable Windows runtime (~ 81 MB).
+- `SHA256SUMS.txt` - hashes of the assets above.
+
 MoeRain C-KT600L — QEMU `kt600` v0.4.3
 ========================================
 

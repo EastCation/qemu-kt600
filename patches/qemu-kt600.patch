@@ -2837,10 +2837,10 @@ index 0000000000..bc4a495ff2
 +type_init(hayes_modem_register_types)
 diff --git a/hw/i386/kt600.c b/hw/i386/kt600.c
 new file mode 100644
-index 0000000000..6415ea42ee
+index 0000000000..d8c7039608
 --- /dev/null
 +++ b/hw/i386/kt600.c
-@@ -0,0 +1,401 @@
+@@ -0,0 +1,413 @@
 +/*
 + * MoeRain C-KT600L: VIA KT600 north bridge + VT8237 south bridge,
 + * Socket A / AMD Athlon motherboard.
@@ -2878,6 +2878,7 @@ index 0000000000..6415ea42ee
 +#include "hw/isa/vt82c686.h"
 +#include "hw/ide/pci.h"
 +#include "hw/core/irq.h"
++#include "hw/intc/i8259.h"
 +#include "hw/core/sysbus.h"
 +#include "hw/i386/kvm/clock.h"
 +#include "system/kvm.h"
@@ -2957,6 +2958,8 @@ index 0000000000..6415ea42ee
 +static void kt600_firmware_defaults_reset(void *opaque)
 +{
 +    KT600FirmwareDefaults *d = opaque;
++    uint16_t pci_irqs = (1u << KT600_PIRQA_IRQ) | (1u << KT600_PIRQB_IRQ) |
++                        (1u << KT600_PIRQC_IRQ) | (1u << KT600_PIRQD_IRQ);
 +
 +    /* PIRQ[A-D] -> ISA IRQ 10, 10, 11, 11 (same as a PC BIOS) */
 +    d->via->config[0x55] = KT600_PIRQA_IRQ << 4;
@@ -2965,6 +2968,14 @@ index 0000000000..6415ea42ee
 +
 +    /* IDE chip enable: both channels on */
 +    d->ide->config[0x40] |= 0x03;
++
++    /*
++     * PCI INTx are level triggered, and a PC BIOS programs the 8259
++     * edge/level registers accordingly.  Without that, an interrupt
++     * edge that arrives while another device holds the same shared
++     * line high is lost for good.
++     */
++    i8259_set_elcr(pci_irqs & 0xff, pci_irqs >> 8);
 +}
 +
 +static void kt600_machine_done(Notifier *notifier, void *data)
@@ -3143,6 +3154,7 @@ index 0000000000..6415ea42ee
 +    assert(x86ms->rtc);
 +
 +    pc_i8259_create(isa_bus, gsi_state->i8259_irq);
++    kt600_firmware_defaults_reset(fw);
 +    ioapic_init_gsi(gsi_state, phb);
 +
 +    pci_ide_create_devs(ide);
@@ -3267,10 +3279,10 @@ index dc34b09c61..a4cf3667cc 100644
 +via_sata_scr_read(unsigned port, unsigned reg, uint64_t val) "SATA SCR port %u reg %u -> 0x%"PRIx64
 +via_sata_scr_write(unsigned port, unsigned reg, uint64_t val) "SATA SCR port %u reg %u <- 0x%"PRIx64
 diff --git a/hw/ide/via.c b/hw/ide/via.c
-index 6c0610ff41..b19ec7bb52 100644
+index 6c0610ff41..546fe2a508 100644
 --- a/hw/ide/via.c
 +++ b/hw/ide/via.c
-@@ -272,9 +272,226 @@ static const TypeInfo via_ide_info = {
+@@ -272,9 +272,244 @@ static const TypeInfo via_ide_info = {
      .class_init    = via_ide_class_init,
  };
  
@@ -3286,6 +3298,7 @@ index 6c0610ff41..b19ec7bb52 100644
 +    PCIIDEState parent_obj;
 +    MemoryRegion scr_bar;
 +    uint32_t scr_control[2];
++    uint8_t irq_level;
 +} ViaSATAState;
 +
 +#define VIA_SATA_SCR_PORT_SIZE 128
@@ -3298,6 +3311,19 @@ index 6c0610ff41..b19ec7bb52 100644
 +    PCIIDEState *d = &s->parent_obj;
 +
 +    return d->bus[port].master != NULL || d->bus[port].slave != NULL;
++}
++
++/* the PCI irq level is the logical OR of the two channels */
++static void via_sata_set_irq(void *opaque, int n, int level)
++{
++    ViaSATAState *s = opaque;
++
++    if (level) {
++        s->irq_level |= 1u << n;
++    } else {
++        s->irq_level &= ~(1u << n);
++    }
++    pci_set_irq(PCI_DEVICE(&s->parent_obj), s->irq_level != 0);
 +}
 +
 +static uint64_t via_sata_scr_read(void *opaque, hwaddr addr, unsigned size)
@@ -3439,13 +3465,17 @@ index 6c0610ff41..b19ec7bb52 100644
 +     */
 +    pci_register_bar(dev, 5, PCI_BASE_ADDRESS_SPACE_IO, &s->scr_bar);
 +
++    qdev_init_gpio_in_named_with_opaque(ds, via_sata_set_irq, s,
++                                        "ide-irq", ARRAY_SIZE(d->bus));
++
 +    for (i = 0; i < ARRAY_SIZE(d->bus); i++) {
 +        ide_bus_init(&d->bus[i], sizeof(d->bus[i]), ds, i, 1);
 +        /*
-+         * Both ports share one PCI interrupt.  Allocate one IRQ per port
-+         * so that the PCI bus IRQ accounting ORs the two levels.
++         * Both ports share the single PCI INTx line, so OR their levels
++         * together instead of letting each bus drive the line directly.
 +         */
-+        ide_bus_init_output_irq(&d->bus[i], pci_allocate_irq(dev));
++        ide_bus_init_output_irq(&d->bus[i],
++                                qdev_get_gpio_in_named(ds, "ide-irq", i));
 +        bmdma_init(&d->bus[i], &d->bmdma[i], d);
 +        ide_bus_register_restart_cb(&d->bus[i]);
 +    }
@@ -3497,6 +3527,31 @@ index 6c0610ff41..b19ec7bb52 100644
  }
  
  type_init(via_ide_register_types)
+diff --git a/hw/intc/i8259.c b/hw/intc/i8259.c
+index 6c784ef2a4..e47321f47e 100644
+--- a/hw/intc/i8259.c
++++ b/hw/intc/i8259.c
+@@ -418,6 +418,20 @@ static void i8259_realize(DeviceState *dev, Error **errp)
+     k->parent_realize(dev, errp);
+ }
+ 
++void i8259_set_elcr(uint8_t master, uint8_t slave)
++{
++    I8259CommonState *pcs, *scs;
++
++    if (!isa_pic) {
++        return;
++    }
++
++    pcs = I8259_COMMON(&isa_pic->i8259[0]);
++    scs = I8259_COMMON(&isa_pic->i8259[1]);
++    pcs->elcr = master & pcs->elcr_mask;
++    scs->elcr = slave & scs->elcr_mask;
++}
++
+ qemu_irq *i8259_init(ISABus *bus, qemu_irq parent_irq_in)
+ {
+     qemu_irq *irq_set;
 diff --git a/hw/isa/vt82c686.c b/hw/isa/vt82c686.c
 index 99be41d0ad..1d75f30afd 100644
 --- a/hw/isa/vt82c686.c
@@ -4081,6 +4136,18 @@ index a7b9fe1317..d68c7e15c6 100644
      }
  };
  
+diff --git a/include/hw/intc/i8259.h b/include/hw/intc/i8259.h
+index 42d6f992ac..2f7f0b4ad7 100644
+--- a/include/hw/intc/i8259.h
++++ b/include/hw/intc/i8259.h
+@@ -17,6 +17,7 @@ extern I8259PICState *isa_pic;
+  * return an (allocated) array of 16 input IRQs.
+  */
+ qemu_irq *i8259_init(ISABus *bus, qemu_irq parent_irq_in);
++void i8259_set_elcr(uint8_t master, uint8_t slave);
+ qemu_irq *kvm_i8259_init(ISABus *bus);
+ int pic_get_output(I8259PICState *s);
+ int pic_read_irq(I8259PICState *s);
 diff --git a/include/hw/isa/vt82c686.h b/include/hw/isa/vt82c686.h
 index ace9e6650e..6f812168b2 100644
 --- a/include/hw/isa/vt82c686.h
