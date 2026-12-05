@@ -1,5 +1,33 @@
-MoeRain C-KT600L — QEMU `kt600` v0.1.0
+MoeRain C-KT600L — QEMU `kt600` v0.2.0
 ========================================
+
+Second public snapshot. Adds a **32-bit UEFI firmware** built from
+EDK2/OVMF with the MoeRain POST splash, alongside the existing
+SeaAwardBIOS path for Windows XP/2000.
+
+新增（v0.2.0）
+--------------
+
+- **32 位 UEFI 固件 `OVMF-IA32.fd`**（4 MB，IA32/OVMF）：
+  - 启动时显示 MoeRain 的 Award/AMI 风格 POST 画面（CPU、内存、
+    IDE、PCI 设备表），带 Energy Star/EPA 标志。
+  - 恢复上游已移除的 OVMF IA32 平台，并为 KT600 `1106:3189` /
+    VT8237 增加 VIA 支持：PM base `0x4000`、ACPI 定时器、
+    `ResetShutdown`（S5）、PIRQ 路由。
+  - 修复 IA32 `UefiCpuPkg/CpuDxe/CpuMp.c` 中 `AllocatePages` 的
+    8 字节写越界（覆盖栈上返回地址）；修复 IA32 DxeIpl 在无 NX
+    的 Athlon XP 上不建立 PAE 页表、导致 CpuDxe 内存属性协议
+    ASSERT 的问题。
+  - 已验证：UEFI Shell、Alpine Linux 3.20 i686（`BOOTIA32.EFI`）
+    启动到登录提示符、UEFI 下 `reset -s` 关机。
+  - Windows XP / 2000 **不支持 UEFI 启动**，仍需使用 `bios.bin`。
+- 新增源码补丁 `edk2-kt600-ia32.patch`（应用到
+  `EastCation/moerain-ovmf` 的 `moerain` 分支，commit `55b2bd600e`）。
+- `kt600-runtime-win64.zip` 加入 `OVMF-IA32.fd` 并更新 README。
+- QEMU 代码与 `qemu-kt600.patch` 相对 v0.1.0 **未变化**。
+
+v0.1.0（2026-12-04）
+====================
 
 First public snapshot of the VIA **KT600 + VT8237** Socket A machine
 (MoeRain C-KT600L), targeting 32-bit Linux and Windows XP/2000.
@@ -57,17 +85,25 @@ Assets
 - `qemu-voodoo3.patch` — optional 3dfx Voodoo3/Banshee PCI device
   (ported from 86Box, GPL-2.0-or-later). Adds `voodoo3` and `voodoo3-vga`.
 - `seaawardbios-kt600.patch` — apply to [SeaAwardBIOS](https://github.com/EastCation/SeaAwardBIOS).
+- `edk2-kt600-ia32.patch` — apply to
+  [EastCation/moerain-ovmf](https://github.com/EastCation/moerain-ovmf)
+  (`moerain`, `55b2bd600e`) to build the 32-bit UEFI firmware.
 - `bios.bin` — prebuilt SeaAwardBIOS firmware (262144 bytes).
+- `OVMF-IA32.fd` — prebuilt 32-bit UEFI firmware (4194304 bytes).
 
 Runtime package (Windows x64)
 -----------------------------
-`kt600-runtime-win64.zip` (≈ 67 MB) is a self-contained portable build:
-QEMU exe + DLLs + `pc-bios` + `bios.bin` + `drivers.iso` + install/start scripts.
+`kt600-runtime-win64.zip` (≈ 72 MB) is a self-contained portable build:
+QEMU exe + DLLs + `pc-bios` + `bios.bin` + `OVMF-IA32.fd` + `drivers.iso` +
+install/start scripts.
 
 Extract anywhere, then:
 - `install-xp.bat "D:\ISOs\winxp.iso"` — create disk and boot XP setup
 - `install-2000.bat "D:\ISOs\win2000.iso"` — same for Windows 2000
 - `start-xp.bat` / `start-2000.bat` — boot an installed system
+
+32-bit UEFI (Linux only; XP/2000 cannot boot UEFI):
+`qemu-system-x86_64.exe -M kt600 -bios OVMF-IA32.fd -m 512 -vga std -cdrom <iso>`
 
 Optional 3dfx Voodoo3 as the primary display (supply your own Voodoo3 BIOS;
 none is bundled):
@@ -82,7 +118,7 @@ nothing so it continues from the hard disk.
 Runtime includes `SDL2.dll` (the bundled QEMU links SDL2; `SDL3.dll` is also
 present for builds that need it).
 
-SHA-256: `553e0f6f11c068466a86f1276ede30712c98968bd71c66a0354a240f63356a1c`
+SHA-256: `dba503f9598e27653ccd2d280eb596d1a94414098c0dc4c3de9e616d6370d373`
 
 Build
 -----

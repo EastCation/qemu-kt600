@@ -24,6 +24,7 @@
 | 串口 ×2 / 并口 / 软驱 | ✅ 已验证 |
 | 拨号调制解调器（`hayes-modem`，内置 Slirp） | ✅ Windows 2000 拨 `0` 成功；Linux `pppd` 已验证 |
 | 3dfx Voodoo3 PCI（可选） | ✅ XP 安装界面 / VGA 文本已实测 |
+| 32 位 UEFI 固件（OVMF IA32 + MoeRain 开机画面） | ✅ UEFI Shell、Alpine 3.20 i686、S5 关机已验证；XP/2000 不支持 UEFI |
 | 真实主板 BIOS 直接启动 | ❌ 不可用（见“已知限制”） |
 
 ## 硬件与设备树
@@ -80,6 +81,37 @@ make -j16 OUT=out/ CROSS_PREFIX=x86_64-elf- HOSTCC=gcc PYTHON=python3
 
 > 本仓库 `bios/bios.bin` 是已构建好的固件，可直接使用。
 
+### 3. 32 位 UEFI 固件（OVMF IA32）
+
+基于 [EastCation/moerain-ovmf](https://github.com/EastCation/moerain-ovmf)
+（edk2 分支 `moerain`，commit `55b2bd600e`）。`patches/edk2-kt600-ia32.patch`
+恢复 OVMF IA32 平台并加入 MoeRain 开机画面与 VIA 支持：
+
+```bash
+git clone https://github.com/EastCation/moerain-ovmf
+cd moerain-ovmf
+git checkout 55b2bd600e
+git apply /path/to/patches/edk2-kt600-ia32.patch
+
+# 先按 edk2 文档准备 BaseTools（Python、NASM、IASL、MSVC 或 GCC）
+# Windows（本构建使用 VS2026，MSVC 14.51）：
+build -a IA32 -t VS2026 -b RELEASE -p OvmfPkg/OvmfPkgIa32.dsc -D FD_SIZE_4MB
+# Linux：
+build -a IA32 -t GCC -b RELEASE -p OvmfPkg/OvmfPkgIa32.dsc -D FD_SIZE_4MB
+# 产物：Build/OvmfIa32/RELEASE_VS2026/FV/OVMF.fd
+```
+
+补丁内容：
+- 恢复 `OvmfPkgIa32.dsc` / `.fdf` 及 IA32 相关源文件（上游已移除 IA32 OVMF）。
+- 加入 `MoeRainPkg/BootSplashDxe`（Award/AMI 风格 POST 画面、CPU/内存/IDE/PCI 信息）。
+- OVMF 识别 KT600 `1106:3189`：VIA PM base `0x4000`、ACPI 定时器、复位/关机、
+  VT8237 PIRQ 路由。
+- 修复 IA32 `CpuMp.c` 中 `AllocatePages` 的 8 字节写越界（栈上返回地址被清零）。
+- IA32 DxeIpl 在无 NX 的 CPU（Athlon XP）上仍建立 PAE 页表，使 CpuDxe 的
+  EFI memory attribute 协议可用。
+
+> 本仓库发布包内的 `OVMF-IA32.fd` 是已构建好的 4 MB 固件。
+
 ## 运行
 
 启动已安装的 Windows XP：
@@ -101,6 +133,24 @@ qemu-system-x86_64 \
   -drive if=none,id=sata0,format=raw,file=sata.img \
   -device ide-hd,drive=sata0,bus=sata.0
 ```
+
+### 32 位 UEFI 启动
+
+用 `OVMF-IA32.fd` 替换 `-bios` 即可走 UEFI 路线（目标系统需自带 32 位
+`BOOTIA32.EFI`）：
+
+```bash
+qemu-system-x86_64 \
+  -M kt600 -bios OVMF-IA32.fd -m 512 -vga std \
+  -cdrom alpine-x86.iso
+```
+
+- 固件启动时显示 MoeRain 的 Award/AMI 风格 POST 画面；ESC 可进入
+  UEFI Boot Manager，无启动设备时会停在 Boot Manager / UEFI Shell。
+- 仅支持 32 位 UEFI 系统。Windows XP / 2000 没有 UEFI 启动能力，请继续
+  使用 `bios.bin`。
+- 已验证 Alpine Linux 3.20 i686 启动到登录提示符；UEFI Shell 下
+  `reset -s` 可经 VT8237 PM 正常关机。
 
 ### 音频（AC'97 + SDL）
 
@@ -184,6 +234,9 @@ qemu-system-x86_64 -M kt600 -bios bios.bin -m 512 \
   声明为 I/O 空间；若声明为 MMIO，`IN` 会读到 `0xff`（DET=0xf），驱动会
   误判每个通道都有设备并最终以 Code 10 失败。
 - **USB**：EHCI/UHCI companion 拓扑按 VT8237 组织，但控制器模型来自通用 EHCI/UHCI。
+- **UEFI 固件**：OVMF IA32 的 VIA 适配只覆盖 PM 定时器、复位/关机、PIRQ
+  路由与 KT600 识别；其余仍按 i440fx/q35 平台逻辑运行。固件为 32 位，
+  不能启动 x64 UEFI 系统。
 
 ### 关于真实 BIOS（`Hkt600lv140.bin`）
 
