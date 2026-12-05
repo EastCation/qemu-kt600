@@ -1,5 +1,828 @@
+diff --git a/hw/audio/Kconfig b/hw/audio/Kconfig
+index ed93fa2698..c56b17bb0d 100644
+--- a/hw/audio/Kconfig
++++ b/hw/audio/Kconfig
+@@ -38,6 +38,11 @@ config PCSPK
+     default y
+     depends on I8254
+ 
++config MPU401
++    bool
++    default y
++    depends on ISA_BUS
++
+ config PL041
+     bool
+ 
+diff --git a/hw/audio/meson.build b/hw/audio/meson.build
+index 3312bcec10..779a86a96f 100644
+--- a/hw/audio/meson.build
++++ b/hw/audio/meson.build
+@@ -8,6 +8,7 @@ system_ss.add(when: 'CONFIG_ES1370', if_true: files('es1370.c'))
+ system_ss.add(when: 'CONFIG_GUS', if_true: files('gus.c', 'gusemu_hal.c', 'gusemu_mixer.c'))
+ system_ss.add(when: 'CONFIG_HDA', if_true: files('intel-hda.c', 'hda-codec.c'))
+ system_ss.add(when: 'CONFIG_PCSPK', if_true: files('pcspk.c'))
++system_ss.add(when: 'CONFIG_MPU401', if_true: files('mpu401.c', 'midiout.c'))
+ system_ss.add(when: 'CONFIG_PL041', if_true: files('pl041.c', 'lm4549.c'))
+ system_ss.add(when: 'CONFIG_SB16', if_true: files('sb16.c'))
+ system_ss.add(when: 'CONFIG_VT82C686', if_true: files('via-ac97.c'))
+diff --git a/hw/audio/midiout.c b/hw/audio/midiout.c
+new file mode 100644
+index 0000000000..41d54fc137
+--- /dev/null
++++ b/hw/audio/midiout.c
+@@ -0,0 +1,460 @@
++/*
++ * Host MIDI output support for the MPU-401 device.
++ *
++ * On Windows this enumerates and drives the WinMM MIDI output devices.
++ * On other hosts the stub reports no devices; the MPU-401 itself still
++ * works for the guest, it just discards its MIDI stream.
++ *
++ * This file is part of the MoeRain C-KT600L personal fork and must not
++ * be submitted to QEMU upstream.  See NOTICE.md.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/error-report.h"
++#include "qemu/thread.h"
++#include "hw/audio/midiout.h"
++#include "trace.h"
++
++#ifdef _WIN32
++#include <io.h>
++#include <mmsystem.h>
++
++/* Bytes of a SysEx message we are willing to buffer. */
++#define MIDIOUT_MAX_SYSEX (64 * 1024)
++
++struct MidiOut {
++    HMIDIOUT handle;
++    QemuMutex lock;
++    GPtrArray *pending;         /* in-flight MIDIHDR * for SysEx */
++    GByteArray *sysex;          /* SysEx being assembled */
++    uint8_t running;            /* running status, 0 if none */
++    uint8_t data[2];
++    int have;
++    int need;
++    bool in_sysex;
++};
++
++static void midiout_send_short(MidiOut *s, DWORD msg)
++{
++    MMRESULT ret = midiOutShortMsg(s->handle, msg);
++
++    if (ret == MMSYSERR_NOERROR) {
++        trace_midiout_short(msg);
++    } else {
++        trace_midiout_error((int)ret, msg);
++    }
++}
++
++static void CALLBACK midiout_winmm_cb(HMIDIOUT handle, UINT msg,
++                                      DWORD_PTR inst, DWORD_PTR param1,
++                                      DWORD_PTR param2)
++{
++    MidiOut *s = (MidiOut *)inst;
++    MIDIHDR *hdr = (MIDIHDR *)param1;
++
++    if (msg != MOM_DONE || !s || !hdr) {
++        return;
++    }
++
++    qemu_mutex_lock(&s->lock);
++    g_ptr_array_remove(s->pending, hdr);
++    midiOutUnprepareHeader(s->handle, hdr, sizeof(*hdr));
++    qemu_mutex_unlock(&s->lock);
++
++    g_free(hdr->lpData);
++    g_free(hdr);
++}
++
++static void midiout_flush_sysex(MidiOut *s)
++{
++    MIDIHDR *hdr;
++    MMRESULT ret;
++
++    if (s->sysex->len == 0) {
++        return;
++    }
++    if (s->sysex->len > MIDIOUT_MAX_SYSEX) {
++        trace_midiout_sysex_drop(s->sysex->len);
++        g_byte_array_set_size(s->sysex, 0);
++        return;
++    }
++
++    hdr = g_new0(MIDIHDR, 1);
++    hdr->lpData = (LPSTR)g_memdup2(s->sysex->data, s->sysex->len);
++    hdr->dwBufferLength = s->sysex->len;
++
++    ret = midiOutPrepareHeader(s->handle, hdr, sizeof(*hdr));
++    if (ret != MMSYSERR_NOERROR) {
++        trace_midiout_error((int)ret, 0);
++        g_free(hdr->lpData);
++        g_free(hdr);
++        g_byte_array_set_size(s->sysex, 0);
++        return;
++    }
++
++    qemu_mutex_lock(&s->lock);
++    g_ptr_array_add(s->pending, hdr);
++    qemu_mutex_unlock(&s->lock);
++
++    trace_midiout_sysex(s->sysex->len);
++    ret = midiOutLongMsg(s->handle, hdr, sizeof(*hdr));
++    if (ret != MMSYSERR_NOERROR) {
++        trace_midiout_error((int)ret, 0);
++        qemu_mutex_lock(&s->lock);
++        g_ptr_array_remove(s->pending, hdr);
++        qemu_mutex_unlock(&s->lock);
++        midiOutUnprepareHeader(s->handle, hdr, sizeof(*hdr));
++        g_free(hdr->lpData);
++        g_free(hdr);
++    }
++
++    g_byte_array_set_size(s->sysex, 0);
++}
++
++int midiout_count(void)
++{
++    return (int)midiOutGetNumDevs();
++}
++
++char *midiout_get_name(int index)
++{
++    MIDIOUTCAPSW caps;
++    MMRESULT ret;
++    wchar_t wname[MAXPNAMELEN];
++    int len;
++
++    if (index < 0 || index >= midiout_count()) {
++        return NULL;
++    }
++
++    memset(&caps, 0, sizeof(caps));
++    ret = midiOutGetDevCapsW((UINT_PTR)index, &caps, sizeof(caps));
++    if (ret != MMSYSERR_NOERROR) {
++        return NULL;
++    }
++
++    memcpy(wname, caps.szPname, sizeof(wname));
++    wname[ARRAY_SIZE(wname) - 1] = 0;
++    len = WideCharToMultiByte(CP_UTF8, 0, wname, -1, NULL, 0, NULL, NULL);
++    if (len <= 0) {
++        return g_strdup("(unknown)");
++    }
++
++    {
++        char *name = g_malloc(len);
++        WideCharToMultiByte(CP_UTF8, 0, wname, -1, name, len, NULL, NULL);
++        return name;
++    }
++}
++
++MidiOut *midiout_open(int index, Error **errp)
++{
++    MidiOut *s;
++    MMRESULT ret;
++    g_autofree char *name = NULL;
++
++    if (index < 0 || index >= midiout_count()) {
++        error_setg(errp, "invalid MIDI output %d (host has %d device(s))",
++                   index, midiout_count());
++        return NULL;
++    }
++
++    s = g_new0(MidiOut, 1);
++    qemu_mutex_init(&s->lock);
++    s->pending = g_ptr_array_new();
++    s->sysex = g_byte_array_new();
++
++    ret = midiOutOpen(&s->handle, (UINT)index,
++                      (DWORD_PTR)midiout_winmm_cb, (DWORD_PTR)s,
++                      CALLBACK_FUNCTION);
++    if (ret != MMSYSERR_NOERROR) {
++        name = midiout_get_name(index);
++        error_setg(errp, "cannot open MIDI output %d '%s' (WinMM error %u)",
++                   index, name ? name : "?", (unsigned)ret);
++        g_byte_array_unref(s->sysex);
++        g_ptr_array_unref(s->pending);
++        qemu_mutex_destroy(&s->lock);
++        g_free(s);
++        return NULL;
++    }
++
++    midiOutReset(s->handle);
++    name = midiout_get_name(index);
++    info_report("mpu401: using host MIDI output %d: %s", index,
++                name ? name : "?");
++    return s;
++}
++
++void midiout_send(MidiOut *s, uint8_t byte)
++{
++    if (!s) {
++        return;
++    }
++
++    trace_midiout_byte(byte);
++
++    /* Real-time messages may appear anywhere and go out immediately. */
++    if (byte >= 0xf8) {
++        midiout_send_short(s, byte);
++        return;
++    }
++
++    if (s->in_sysex) {
++        g_byte_array_append(s->sysex, &byte, 1);
++        if (byte == 0xf7) {
++            s->in_sysex = false;
++            s->running = 0;
++            midiout_flush_sysex(s);
++        }
++        return;
++    }
++
++    if (byte & 0x80) {
++        s->running = byte;
++        s->have = 0;
++
++        switch (byte & 0xf0) {
++        case 0x80:
++        case 0x90:
++        case 0xa0:
++        case 0xb0:
++        case 0xe0:
++            s->need = 2;
++            return;
++        case 0xc0:
++        case 0xd0:
++            s->need = 1;
++            return;
++        default:
++            break;
++        }
++
++        switch (byte) {
++        case 0xf0:                      /* SysEx start */
++            s->in_sysex = true;
++            g_byte_array_set_size(s->sysex, 0);
++            g_byte_array_append(s->sysex, &byte, 1);
++            s->need = 0;
++            return;
++        case 0xf1:                      /* MTC quarter frame */
++        case 0xf3:                      /* song select */
++            s->need = 1;
++            return;
++        case 0xf2:                      /* song position */
++            s->need = 2;
++            return;
++        case 0xf6:                      /* tune request */
++        case 0xf7:                      /* EOX outside SysEx */
++            midiout_send_short(s, byte);
++            break;
++        default:
++            break;
++        }
++        s->running = 0;
++        s->need = 0;
++        return;
++    }
++
++    if (!s->running || s->need == 0 || s->have >= s->need) {
++        return;
++    }
++
++    s->data[s->have++] = byte;
++    if (s->have == s->need) {
++        DWORD msg = s->running | ((DWORD)s->data[0] << 8);
++        if (s->need == 2) {
++            msg |= (DWORD)s->data[1] << 16;
++        }
++        midiout_send_short(s, msg);
++        s->have = 0;
++        if (s->running >= 0xf0) {
++            s->running = 0;
++        }
++    }
++}
++
++void midiout_close(MidiOut *s)
++{
++    bool idle;
++
++    if (!s) {
++        return;
++    }
++
++    midiOutReset(s->handle);
++
++    /* Give WinMM a moment to complete queued SysEx buffers. */
++    for (int i = 0; i < 200; i++) {
++        qemu_mutex_lock(&s->lock);
++        idle = s->pending->len == 0;
++        qemu_mutex_unlock(&s->lock);
++        if (idle) {
++            break;
++        }
++        g_usleep(10000);
++    }
++
++    midiOutClose(s->handle);
++
++    qemu_mutex_lock(&s->lock);
++    idle = s->pending->len == 0;
++    qemu_mutex_unlock(&s->lock);
++
++    if (!idle) {
++        /*
++         * A MOM_DONE callback still references @s.  Leaking this small
++         * structure at shutdown is safer than a use-after-free.
++         */
++        return;
++    }
++
++    g_byte_array_unref(s->sysex);
++    g_ptr_array_unref(s->pending);
++    qemu_mutex_destroy(&s->lock);
++    g_free(s);
++}
++
++#else /* !_WIN32 */
++
++struct MidiOut {
++    int unused;
++};
++
++int midiout_count(void)
++{
++    return 0;
++}
++
++char *midiout_get_name(int index)
++{
++    (void)index;
++    return NULL;
++}
++
++MidiOut *midiout_open(int index, Error **errp)
++{
++    (void)index;
++    error_setg(errp, "host MIDI output is not supported on this platform");
++    return NULL;
++}
++
++void midiout_send(MidiOut *s, uint8_t byte)
++{
++    (void)s;
++    (void)byte;
++}
++
++void midiout_close(MidiOut *s)
++{
++    (void)s;
++}
++
++#endif /* _WIN32 */
++
++static int midiout_selected = -1;
++static bool midiout_pick_done;
++
++static int midiout_read_byte(void)
++{
++#ifdef _WIN32
++    unsigned char c;
++
++    if (_read(_fileno(stdin), &c, 1) != 1) {
++        return EOF;
++    }
++    return c;
++#else
++    unsigned char c;
++
++    if (read(STDIN_FILENO, &c, 1) != 1) {
++        return EOF;
++    }
++    return c;
++#endif
++}
++
++static int midiout_read_number(void)
++{
++    char line[32];
++    int len = 0;
++    int c;
++
++    for (;;) {
++        c = midiout_read_byte();
++        if (c == EOF) {
++            return -1;
++        }
++        if (c == '\r' || c == '\n') {
++            if (len == 0) {
++                continue;
++            }
++            break;
++        }
++        if ((c == '\b' || c == 0x7f) && len > 0) {
++            len--;
++            continue;
++        }
++        if (c >= '0' && c <= '9' && len < (int)sizeof(line) - 1) {
++            line[len++] = c;
++        }
++    }
++
++    line[len] = '\0';
++    return atoi(line);
++}
++
++int midiout_pick(void)
++{
++    int count, index;
++
++    if (midiout_pick_done) {
++        return midiout_selected;
++    }
++    midiout_pick_done = true;
++
++    count = midiout_count();
++    if (count <= 0) {
++        warn_report("mpu401: no host MIDI output devices found; "
++                    "MIDI output disabled");
++        midiout_selected = -1;
++        return -1;
++    }
++
++#ifdef _WIN32
++    if (!getenv("QEMU_MPU401_PROMPT") && !_isatty(_fileno(stdin)))
++#else
++    if (!getenv("QEMU_MPU401_PROMPT") && !isatty(STDIN_FILENO))
++#endif
++    {
++        index = 0;
++        info_report("mpu401: no console for MIDI output selection, "
++                    "using device 0");
++    } else {
++        fprintf(stderr, "======Please choose a mpu401 output=====\n");
++        for (int i = 0; i < count; i++) {
++            g_autofree char *name = midiout_get_name(i);
++            fprintf(stderr, "[%d] %s\n", i, name ? name : "(unknown)");
++        }
++        fprintf(stderr, "========================================\n");
++
++        for (;;) {
++            fprintf(stderr, "\nenter a number: ");
++            fflush(stderr);
++            index = midiout_read_number();
++            if (index >= 0 && index < count) {
++                break;
++            }
++            if (index < 0) {
++                fprintf(stderr, "\n");
++                midiout_selected = -1;
++                return -1;
++            }
++            fprintf(stderr, "invalid choice, expected 0..%d\n", count - 1);
++        }
++    }
++
++    midiout_selected = index;
++    return index;
++}
+diff --git a/hw/audio/midiout.h b/hw/audio/midiout.h
+new file mode 100644
+index 0000000000..a47961d227
+--- /dev/null
++++ b/hw/audio/midiout.h
+@@ -0,0 +1,44 @@
++/*
++ * Host MIDI output support for the MPU-401 emulation.
++ *
++ * Windows uses the WinMM MIDI output API, which exposes exactly the
++ * devices the user sees in the "MIDI output" selection of other
++ * applications (Microsoft GS Wavetable Synth, VirtualMIDISynth, ...).
++ * The index accepted here is the WinMM device number.
++ *
++ * This file is part of the MoeRain C-KT600L personal fork and must not
++ * be submitted to QEMU upstream.  See NOTICE.md.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#ifndef HW_AUDIO_MIDIOUT_H
++#define HW_AUDIO_MIDIOUT_H
++
++#include "qapi/error.h"
++
++typedef struct MidiOut MidiOut;
++
++/* Number of host MIDI output devices, 0 if unsupported/none. */
++int midiout_count(void);
++
++/* Name of device @index (UTF-8), or NULL.  Free with g_free(). */
++char *midiout_get_name(int index);
++
++/*
++ * Ask the user which output to use when the mpu401 "output" property was
++ * not given.  Prints the list on the console and reads a number from
++ * stdin.  Returns -1 when no device is available.  The answer is cached,
++ * so additional mpu401 devices reuse the same selection.
++ */
++int midiout_pick(void);
++
++/* Open host device @index, or return NULL and set @errp. */
++MidiOut *midiout_open(int index, Error **errp);
++
++/* Feed one MIDI byte (running status and SysEx are handled internally). */
++void midiout_send(MidiOut *s, uint8_t byte);
++
++void midiout_close(MidiOut *s);
++
++#endif /* HW_AUDIO_MIDIOUT_H */
+diff --git a/hw/audio/mpu401.c b/hw/audio/mpu401.c
+new file mode 100644
+index 0000000000..140f4fc5ae
+--- /dev/null
++++ b/hw/audio/mpu401.c
+@@ -0,0 +1,273 @@
++/*
++ * Roland MPU-401 MIDI interface (ISA, UART mode) for the MoeRain
++ * C-KT600L machine.
++ *
++ * The guest sees the classic two-port interface at 0x330/0x331.  Data
++ * written in UART mode is forwarded to a host MIDI output selected with
++ * the "output" property (WinMM device number); when the property is not
++ * given the user is asked at startup.
++ *
++ * This file is part of the MoeRain C-KT600L personal fork and must not
++ * be submitted to QEMU upstream.  See NOTICE.md.
++ *
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++
++#include "qemu/osdep.h"
++#include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/isa/isa.h"
++#include "hw/audio/midiout.h"
++#include "qapi/error.h"
++#include "qemu/bitops.h"
++#include "qemu/error-report.h"
++#include "qemu/module.h"
++#include "qom/object.h"
++#include "trace.h"
++
++#define TYPE_MPU401 "mpu401"
++OBJECT_DECLARE_SIMPLE_TYPE(MPU401State, MPU401)
++
++#define MPU401_FIFO_SIZE 8
++
++/* Answers the real MPU-401 queues after a reset / version request. */
++#define MPU401_ACK          0xfe
++#define MPU401_VERSION      0x15
++#define MPU401_REVISION     0x01
++
++struct MPU401State {
++    ISADevice parent_obj;
++
++    MemoryRegion ioport;
++    qemu_irq pic;
++    uint32_t iobase;
++    uint32_t irq_num;
++    int32_t output;
++
++    MidiOut *midi;
++
++    bool uart_mode;
++    uint8_t fifo[MPU401_FIFO_SIZE];
++    int fifo_r;
++    int fifo_w;
++    int fifo_n;
++};
++
++static void mpu401_fifo_push(MPU401State *s, uint8_t value)
++{
++    if (s->fifo_n == MPU401_FIFO_SIZE) {
++        return;
++    }
++    if (s->fifo_n == 0) {
++        qemu_irq_raise(s->pic);
++    }
++    s->fifo[s->fifo_w] = value;
++    s->fifo_w = (s->fifo_w + 1) % MPU401_FIFO_SIZE;
++    s->fifo_n++;
++}
++
++static uint8_t mpu401_fifo_pop(MPU401State *s)
++{
++    uint8_t value;
++
++    if (s->fifo_n == 0) {
++        /* Matches the MPU-401, which returns an ACK when idle. */
++        return MPU401_ACK;
++    }
++
++    value = s->fifo[s->fifo_r];
++    s->fifo_r = (s->fifo_r + 1) % MPU401_FIFO_SIZE;
++    s->fifo_n--;
++    if (s->fifo_n == 0) {
++        qemu_irq_lower(s->pic);
++    }
++    return value;
++}
++
++static void mpu401_clear_fifo(MPU401State *s)
++{
++    s->fifo_r = 0;
++    s->fifo_w = 0;
++    s->fifo_n = 0;
++    qemu_irq_lower(s->pic);
++}
++
++static uint64_t mpu401_read(void *opaque, hwaddr addr, unsigned size)
++{
++    MPU401State *s = opaque;
++    uint8_t value;
++
++    if (addr == 0) {
++        /* Data port. */
++        value = mpu401_fifo_pop(s);
++    } else {
++        /*
++         * Status port: bits 7..6 are active low.  Bit 7 clear means a
++         * byte is waiting for the guest, bit 6 clear means it may write.
++         */
++        value = 0x3f;
++        if (s->fifo_n == 0) {
++            value |= 0x80;
++        }
++    }
++
++    trace_mpu401_io_read(addr, value);
++    return value;
++}
++
++static void mpu401_write(void *opaque, hwaddr addr, uint64_t val,
++                         unsigned size)
++{
++    MPU401State *s = opaque;
++    uint8_t value = val;
++
++    trace_mpu401_io_write(addr, value);
++
++    if (addr == 0) {
++        /* Data port: in UART mode this is the MIDI byte stream. */
++        if (s->uart_mode) {
++            midiout_send(s->midi, value);
++        }
++        return;
++    }
++
++    /* Command port.  In UART mode only the reset command is honoured. */
++    if (s->uart_mode && value != 0xff) {
++        return;
++    }
++
++    switch (value) {
++    case 0xff:                          /* reset */
++        if (s->uart_mode) {
++            s->uart_mode = false;
++            mpu401_clear_fifo(s);
++        } else {
++            mpu401_clear_fifo(s);
++            mpu401_fifo_push(s, MPU401_ACK);
++        }
++        break;
++    case 0x3f:                          /* enter UART mode */
++        s->uart_mode = true;
++        mpu401_fifo_push(s, MPU401_ACK);
++        break;
++    case 0xac:                          /* request version */
++        mpu401_fifo_push(s, MPU401_ACK);
++        mpu401_fifo_push(s, MPU401_VERSION);
++        break;
++    case 0xad:                          /* request revision */
++        mpu401_fifo_push(s, MPU401_ACK);
++        mpu401_fifo_push(s, MPU401_REVISION);
++        break;
++    default:
++        if (!s->uart_mode) {
++            mpu401_fifo_push(s, MPU401_ACK);
++        }
++        break;
++    }
++}
++
++static const MemoryRegionOps mpu401_ops = {
++    .read = mpu401_read,
++    .write = mpu401_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid = {
++        .min_access_size = 1,
++        .max_access_size = 1,
++    },
++    .impl = {
++        .min_access_size = 1,
++        .max_access_size = 1,
++    },
++};
++
++static void mpu401_reset(DeviceState *dev)
++{
++    MPU401State *s = MPU401(dev);
++
++    s->uart_mode = false;
++    mpu401_clear_fifo(s);
++}
++
++static void mpu401_realize(DeviceState *dev, Error **errp)
++{
++    MPU401State *s = MPU401(dev);
++    ISABus *bus = isa_bus_from_device(ISA_DEVICE(dev));
++
++    if (s->irq_num >= ISA_NUM_IRQS) {
++        error_setg(errp, "invalid IRQ %u (max %u)", s->irq_num,
++                   ISA_NUM_IRQS - 1);
++        return;
++    }
++    s->pic = isa_bus_get_irq(bus, s->irq_num);
++
++    if (s->output < -1) {
++        error_setg(errp, "invalid MIDI output %d", s->output);
++        return;
++    }
++
++    if (s->output >= 0) {
++        s->midi = midiout_open(s->output, errp);
++        if (!s->midi) {
++            return;
++        }
++    } else {
++        int index = midiout_pick();
++
++        if (index >= 0) {
++            s->midi = midiout_open(index, errp);
++            if (!s->midi) {
++                return;
++            }
++        }
++    }
++
++    memory_region_init_io(&s->ioport, OBJECT(dev), &mpu401_ops, s,
++                          "mpu401", 2);
++    isa_register_ioport(ISA_DEVICE(dev), &s->ioport, s->iobase);
++}
++
++static void mpu401_unrealize(DeviceState *dev)
++{
++    MPU401State *s = MPU401(dev);
++
++    if (s->midi) {
++        midiout_close(s->midi);
++        s->midi = NULL;
++    }
++}
++
++static const Property mpu401_properties[] = {
++    DEFINE_PROP_UINT32("iobase", MPU401State, iobase, 0x330),
++    /*
++     * IRQ 9 is the ACPI SCI on the PIIX4-compatible south bridge used by
++     * this machine, so default to the equally common jumper setting 5.
++     */
++    DEFINE_PROP_UINT32("irq", MPU401State, irq_num, 5),
++    DEFINE_PROP_INT32("output", MPU401State, output, -1),
++};
++
++static void mpu401_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = mpu401_realize;
++    dc->unrealize = mpu401_unrealize;
++    device_class_set_legacy_reset(dc, mpu401_reset);
++    device_class_set_props(dc, mpu401_properties);
++    dc->desc = "Roland MPU-401 MIDI interface";
++    set_bit(DEVICE_CATEGORY_SOUND, dc->categories);
++}
++
++static const TypeInfo mpu401_info = {
++    .name          = TYPE_MPU401,
++    .parent        = TYPE_ISA_DEVICE,
++    .instance_size = sizeof(MPU401State),
++    .class_init    = mpu401_class_init,
++};
++
++static void mpu401_register_types(void)
++{
++    type_register_static(&mpu401_info);
++}
++
++type_init(mpu401_register_types);
 diff --git a/hw/audio/trace-events b/hw/audio/trace-events
-index 30f5921545..0a635eb542 100644
+index 30f5921545..12408f2109 100644
 --- a/hw/audio/trace-events
 +++ b/hw/audio/trace-events
 @@ -29,6 +29,7 @@ pcspk_io_write(uint16_t addr, uint8_t val) "[0x%"PRIx16"] <- 0x%"PRIx8
@@ -10,6 +833,21 @@ index 30f5921545..0a635eb542 100644
  via_ac97_sgd_fetch(uint32_t curr, uint32_t addr, char stop, char eol, char flag, uint32_t len) "curr=0x%x addr=0x%x %c%c%c len=%d"
  via_ac97_sgd_read(uint64_t addr, unsigned size, uint64_t val) "0x%"PRIx64" %d -> 0x%"PRIx64
  via_ac97_sgd_write(uint64_t addr, unsigned size, uint64_t val) "0x%"PRIx64" %d <- 0x%"PRIx64
+@@ -61,3 +62,14 @@ virtio_snd_handle_event(void) "event queue callback called"
+ virtio_snd_pcm_stream_flush(uint32_t stream) "flushing stream %"PRIu32
+ virtio_snd_handle_tx_xfer(void) "tx queue callback called"
+ virtio_snd_handle_rx_xfer(void) "rx queue callback called"
++
++# mpu401.c
++mpu401_io_read(uint32_t addr, uint32_t value) "read [0x%x] -> 0x%02x"
++mpu401_io_write(uint32_t addr, uint32_t value) "write [0x%x] <- 0x%02x"
++
++# midiout.c
++midiout_byte(uint32_t byte) "midi byte 0x%02x"
++midiout_short(uint32_t msg) "midi short message 0x%08x"
++midiout_error(int err, uint32_t msg) "winmm error %d (msg 0x%08x)"
++midiout_sysex(uint32_t len) "midi sysex, %u bytes"
++midiout_sysex_drop(uint32_t len) "dropping oversized midi sysex, %u bytes"
 diff --git a/hw/audio/via-ac97.c b/hw/audio/via-ac97.c
 index 9d61283542..dde7149e8d 100644
 --- a/hw/audio/via-ac97.c
@@ -2387,6 +3225,18 @@ index 6bb73b8731..af2e7fa109 100644
  i386_ss.add(when: 'CONFIG_ISAPC', if_true: files('isapc.c'))
  i386_ss.add(when: 'CONFIG_MICROVM', if_true: files('x86-common.c', 'microvm.c', 'acpi-microvm.c', 'microvm-dt.c'))
  i386_ss.add(when: 'CONFIG_NITRO_ENCLAVE', if_true: files('nitro_enclave.c'))
+diff --git a/hw/ide/trace-events b/hw/ide/trace-events
+index dc34b09c61..a4cf3667cc 100644
+--- a/hw/ide/trace-events
++++ b/hw/ide/trace-events
+@@ -130,3 +130,7 @@ handle_cmd_fis_dump(void *s, int port, const char *fis) "ahci(%p)[%d]: %s"
+ # ahci-allwinner.c
+ allwinner_ahci_mem_read(void *s, void *a, uint64_t addr, uint64_t val, unsigned size) "ahci(%p): read a=%p addr=0x%"PRIx64" val=0x%"PRIx64", size=%d"
+ allwinner_ahci_mem_write(void *s, void *a, uint64_t addr, uint64_t val, unsigned size) "ahci(%p): write a=%p addr=0x%"PRIx64" val=0x%"PRIx64", size=%d"
++
++# via.c (VT6420 SATA)
++via_sata_scr_read(unsigned port, unsigned reg, uint64_t val) "SATA SCR port %u reg %u -> 0x%"PRIx64
++via_sata_scr_write(unsigned port, unsigned reg, uint64_t val) "SATA SCR port %u reg %u <- 0x%"PRIx64
 diff --git a/hw/ide/via.c b/hw/ide/via.c
 index 6c0610ff41..b19ec7bb52 100644
 --- a/hw/ide/via.c

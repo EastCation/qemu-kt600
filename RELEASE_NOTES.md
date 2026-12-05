@@ -1,3 +1,28 @@
+MoeRain C-KT600L — QEMU `kt600` v0.3.0
+========================================
+
+Third public snapshot. Adds a Roland **MPU-401** MIDI interface that
+forwards the guest MIDI stream to a host WinMM output device.
+
+新增（v0.3.0）
+--------------
+
+- **Roland MPU-401**：新增 ISA 设备 `mpu401`（`-device mpu401`）：
+  - 经典两端口接口，默认 I/O `0x330/0x331`、IRQ 5（IRQ 9 在 kt600 上
+    被 ACPI SCI 占用）。
+  - UART 模式：数据端口的 MIDI 字节流支持 running status、SysEx 和
+    realtime 消息，转发到宿主机 MIDI 输出（Windows WinMM）。
+  - 智能模式：复位、进入 UART、版本 / 修订查询，其余命令回 ACK。
+  - `output=<n>` 选择宿主 MIDI 设备；省略时在启动时（POST 之前）列出
+    本机设备并提示输入编号；stdin 不是控制台时自动选 0，
+    `QEMU_MPU401_PROMPT=1` 可强制显示选择列表。
+  - 已验证：HMP 直接访问寄存器完成复位、UART 切换、音符 / 音色 / SysEx，
+    trace 显示 WinMM 收到对应的 short / long message。
+- 修复 `qemu-kt600.patch`：补上 `hw/ide/trace-events` 中的 VT6420 SCR
+  跟踪事件（v0.2.0 补丁遗漏了它，从补丁重建 QEMU 会链接失败）。
+- `kt600-runtime-win64.zip`：更新 QEMU 可执行文件与 README（新增
+  MPU-401 章节）。
+
 MoeRain C-KT600L — QEMU `kt600` v0.2.0
 ========================================
 

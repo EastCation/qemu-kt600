@@ -23,6 +23,7 @@
 | AC'97 音频 | ✅ VIA WDM 驱动可安装、编解码器有实际寄存器活动（默认 `-audio sdl`） |
 | 串口 ×2 / 并口 / 软驱 | ✅ 已验证 |
 | 拨号调制解调器（`hayes-modem`，内置 Slirp） | ✅ Windows 2000 拨 `0` 成功；Linux `pppd` 已验证 |
+| MPU-401 MIDI（`mpu401`，宿主 WinMM 输出） | ✅ 复位 / UART / running status / SysEx 已测，MIDI 消息已送达宿主设备 |
 | 3dfx Voodoo3 PCI（可选） | ✅ XP 安装界面 / VGA 文本已实测 |
 | 32 位 UEFI 固件（OVMF IA32 + MoeRain 开机画面） | ✅ UEFI Shell、Alpine 3.20 i686、S5 关机已验证；XP/2000 不支持 UEFI |
 | 真实主板 BIOS 直接启动 | ❌ 不可用（见“已知限制”） |
@@ -39,6 +40,8 @@
 - **网卡**：Realtek RTL8139（默认）
 - **调制解调器**：可选 Hayes 兼容 `hayes-modem`，接在 COM1–COM4 之一（默认 COM2），
   内置 AT 命令 + PPP + 独立 Slirp（`10.0.3.0/24`）
+- **MIDI**：可选 Roland MPU-401（`mpu401`，UART 模式，I/O `0x330/0x331`、
+  IRQ 5），MIDI 字节流转发到宿主机 WinMM 输出设备
 - **超级 I/O**：2× 串口、1× 并口、1× 软驱、PS/2 键鼠
 
 PIRQ[A-D] 默认路由为 `10:10:11:11`，使用外部 8259 + IOAPIC（`has-pic=false`）。
@@ -178,6 +181,40 @@ qemu-system-x86_64 -M kt600,mc97=off ...
 
 默认仍为 `mc97=on`，与原板一致；`-M kt600,help` 可查看该选项。
 
+### MPU-401 MIDI（可选）
+
+`kt600` 带一个 Roland MPU-401（UART 模式）ISA 设备，但默认不实例化，
+需要时用 `-device mpu401` 加上。端口 `0x330/0x331`，默认 IRQ 5（IRQ 9
+在这台机型上被 ACPI SCI 占用）。guest 写入数据端口的 MIDI 字节流
+（支持 running status、SysEx、realtime 消息）会转发到宿主机 MIDI 输出：
+
+```bash
+qemu-system-x86_64 -M kt600 -bios bios.bin -m 512 \
+  -device mpu401,output=3 ...
+```
+
+- `output` 是宿主机 WinMM MIDI 输出编号。省略时，QEMU 在启动时
+  （POST 之前）于控制台列出本机设备并等待输入：
+
+  ```
+  ======Please choose a mpu401 output=====
+  [0] MoeRain AWE64 Platinum FM Synth
+  [1] MoeRain AWE64 Platinum Synth
+  ...
+  [3] Microsoft GS Wavetable Synth
+  ...
+  ========================================
+  enter a number:
+  ```
+
+  若 stdin 不是控制台（自动化或无控制台启动），会自动选择 0；也可设
+  `QEMU_MPU401_PROMPT=1` 强制显示选择列表。
+- 其它属性：`iobase=0x330`（默认）、`irq=5`（默认）；`-device mpu401,help`
+  可查看全部属性。
+- 仅实现 MIDI 输出（host → 音源），没有 MIDI IN，也没有完整的智能模式
+  命令集。Windows 2000/XP 需安装“MPU-401 Compatible MIDI Device”
+  （I/O `0x330`、IRQ 5）；Linux 用 `snd-mpu401`。
+
 ### 拨号调制解调器（`hayes-modem`）
 
 `kt600` 附带一个 Hayes 兼容的内置调制解调器：它是标准 16550 串口 +
@@ -234,6 +271,8 @@ qemu-system-x86_64 -M kt600 -bios bios.bin -m 512 \
   声明为 I/O 空间；若声明为 MMIO，`IN` 会读到 `0xff`（DET=0xf），驱动会
   误判每个通道都有设备并最终以 Code 10 失败。
 - **USB**：EHCI/UHCI companion 拓扑按 VT8237 组织，但控制器模型来自通用 EHCI/UHCI。
+- **MPU-401**：实现 UART 模式与 MIDI 输出，智能模式只处理常用的复位、
+  UART 切换和版本查询；没有 MIDI IN，也没有宿主 MIDI 输入的转发。
 - **UEFI 固件**：OVMF IA32 的 VIA 适配只覆盖 PM 定时器、复位/关机、PIRQ
   路由与 KT600 识别；其余仍按 i440fx/q35 平台逻辑运行。固件为 32 位，
   不能启动 x64 UEFI 系统。
