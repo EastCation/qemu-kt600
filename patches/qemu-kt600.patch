@@ -1991,10 +1991,10 @@ index 0000000000..bc4a495ff2
 +type_init(hayes_modem_register_types)
 diff --git a/hw/i386/kt600.c b/hw/i386/kt600.c
 new file mode 100644
-index 0000000000..a9793157fd
+index 0000000000..f305d84fac
 --- /dev/null
 +++ b/hw/i386/kt600.c
-@@ -0,0 +1,315 @@
+@@ -0,0 +1,380 @@
 +/*
 + * MoeRain C-KT600L: VIA KT600 north bridge + VT8237 south bridge,
 + * Socket A / AMD Athlon motherboard.
@@ -2046,6 +2046,25 @@ index 0000000000..a9793157fd
 + * functions occupy 00:11.1 .. 00:11.6.
 + */
 +#define KT600_SOUTH_BRIDGE_DEVFN PCI_DEVFN(0x11, 0)
++
++/*
++ * Machine state.  The only board-specific knob so far is the integrated
++ * MC'97 modem codec (PCI function 6 of the south bridge): its Linux
++ * driver needs the full codec emulation and Windows has no driver for
++ * it at all, so `-M kt600,mc97=off` hides it.
++ */
++typedef struct KT600MachineState {
++    PCMachineState parent_obj;
++
++    bool mc97_enabled;
++} KT600MachineState;
++
++#define TYPE_KT600_MACHINE MACHINE_TYPE_NAME("kt600")
++
++static KT600MachineState *kt600_machine_state(MachineState *machine)
++{
++    return (KT600MachineState *)machine;
++}
 +
 +/*
 + * ISA IRQs the VT8237 routes PIRQ[A-D] to by default.  These match the
@@ -2111,6 +2130,7 @@ index 0000000000..a9793157fd
 +
 +static void kt600_init(MachineState *machine)
 +{
++    KT600MachineState *kms = kt600_machine_state(machine);
 +    PCMachineState *pcms = PC_MACHINE(machine);
 +    PCMachineClass *pcmc = PC_MACHINE_GET_CLASS(pcms);
 +    X86MachineState *x86ms = X86_MACHINE(machine);
@@ -2223,6 +2243,9 @@ index 0000000000..a9793157fd
 +    }
 +    /* The machine provides the 8259 pair, like the PIIX machines do */
 +    object_property_set_bool(OBJECT(via_pci), "has-pic", false, &error_fatal);
++    /* MC'97 modem codec: on unless the user asked for mc97=off */
++    object_property_set_bool(OBJECT(via_pci), "has-mc97",
++                             kms->mc97_enabled, &error_fatal);
 +    /*
 +     * Let pc_basic_device_init() create the PIT so that IRQ0 and the
 +     * PC speaker port (0x61, used by the PM timer rate check) exist.
@@ -2309,7 +2332,49 @@ index 0000000000..a9793157fd
 +    m->no_parallel = !module_object_class_by_name("isa-parallel");
 +}
 +
-+DEFINE_PC_MACHINE(kt600, "kt600", kt600_init, kt600_machine_options);
++static bool kt600_get_mc97(Object *obj, Error **errp)
++{
++    return ((KT600MachineState *)obj)->mc97_enabled;
++}
++
++static void kt600_set_mc97(Object *obj, bool value, Error **errp)
++{
++    ((KT600MachineState *)obj)->mc97_enabled = value;
++}
++
++static void kt600_machine_instance_init(Object *obj)
++{
++    /* Real boards have the codec; keep it enabled unless asked otherwise */
++    ((KT600MachineState *)obj)->mc97_enabled = true;
++}
++
++static void kt600_machine_class_init(ObjectClass *oc, const void *data)
++{
++    MachineClass *mc = MACHINE_CLASS(oc);
++
++    kt600_machine_options(mc);
++    mc->init = kt600_init;
++
++    object_class_property_add_bool(oc, "mc97",
++                                   kt600_get_mc97, kt600_set_mc97);
++    object_class_property_set_description(oc, "mc97",
++        "Enable/disable the VT8237 MC'97 modem codec (default: on)");
++}
++
++static const TypeInfo kt600_machine_type = {
++    .name          = TYPE_KT600_MACHINE,
++    .parent        = TYPE_PC_MACHINE,
++    .instance_size = sizeof(KT600MachineState),
++    .instance_init = kt600_machine_instance_init,
++    .class_init    = kt600_machine_class_init,
++};
++
++static void kt600_machine_register(void)
++{
++    type_register_static(&kt600_machine_type);
++}
++
++type_init(kt600_machine_register)
 diff --git a/hw/i386/meson.build b/hw/i386/meson.build
 index 6bb73b8731..af2e7fa109 100644
 --- a/hw/i386/meson.build
@@ -2554,7 +2619,7 @@ index 6c0610ff41..b19ec7bb52 100644
  
  type_init(via_ide_register_types)
 diff --git a/hw/isa/vt82c686.c b/hw/isa/vt82c686.c
-index 99be41d0ad..0db17f1fda 100644
+index 99be41d0ad..1d75f30afd 100644
 --- a/hw/isa/vt82c686.c
 +++ b/hw/isa/vt82c686.c
 @@ -32,6 +32,8 @@
@@ -2675,7 +2740,7 @@ index 99be41d0ad..0db17f1fda 100644
      device_class_set_legacy_reset(dc, via_pm_reset);
      /* Reason: part of VIA south bridge, does not exist stand alone */
      dc->user_creatable = false;
-@@ -593,14 +641,31 @@ OBJECT_DECLARE_SIMPLE_TYPE(ViaISAState, VIA_ISA)
+@@ -593,17 +641,36 @@ OBJECT_DECLARE_SIMPLE_TYPE(ViaISAState, VIA_ISA)
  struct ViaISAState {
      PCIDevice dev;
  
@@ -2709,7 +2774,12 @@ index 99be41d0ad..0db17f1fda 100644
      ViaPMState pm;
      ViaAC97State ac97;
      PCIDevice mc97;
-@@ -620,19 +685,42 @@ static void via_isa_init(Object *obj)
++    /* MC'97 modem codec (function 6); boards may turn it off */
++    bool mc97_enabled;
+ };
+ 
+ static const VMStateDescription vmstate_via = {
+@@ -620,12 +687,34 @@ static void via_isa_init(Object *obj)
  {
      ViaISAState *s = VIA_ISA(obj);
  
@@ -2724,9 +2794,9 @@ index 99be41d0ad..0db17f1fda 100644
 -    object_initialize_child(obj, "uhci1", &s->uhci[0], TYPE_VT82C686B_USB_UHCI);
 -    object_initialize_child(obj, "uhci2", &s->uhci[1], TYPE_VT82C686B_USB_UHCI);
 -    object_initialize_child(obj, "ac97", &s->ac97, TYPE_VIA_AC97);
-     object_initialize_child(obj, "mc97", &s->mc97, TYPE_VIA_MC97);
- }
- 
+-    object_initialize_child(obj, "mc97", &s->mc97, TYPE_VIA_MC97);
++}
++
 +static const Property via_isa_properties[] = {
 +    /*
 +     * Set to false when the machine provides its own 8259 pair (x86 PC
@@ -2737,6 +2807,7 @@ index 99be41d0ad..0db17f1fda 100644
 +    DEFINE_PROP_BOOL("has-pit", ViaISAState, has_pit, true),
 +    DEFINE_PROP_STRING("uhci-masterbus", ViaISAState, uhci_masterbus),
 +    DEFINE_PROP_UINT32("uhci-firstport", ViaISAState, uhci_firstport, 0),
++    DEFINE_PROP_BOOL("has-mc97", ViaISAState, mc97_enabled, true),
 +};
 +
 +static void via_isa_class_init(ObjectClass *oc, const void *data)
@@ -2744,10 +2815,10 @@ index 99be41d0ad..0db17f1fda 100644
 +    DeviceClass *dc = DEVICE_CLASS(oc);
 +
 +    device_class_set_props(dc, via_isa_properties);
-+}
-+
+ }
+ 
  static const TypeInfo via_isa_info = {
-     .name          = TYPE_VIA_ISA,
+@@ -633,6 +722,7 @@ static const TypeInfo via_isa_info = {
      .parent        = TYPE_PCI_DEVICE,
      .instance_size = sizeof(ViaISAState),
      .instance_init = via_isa_init,
@@ -2755,7 +2826,7 @@ index 99be41d0ad..0db17f1fda 100644
      .abstract      = true,
      .interfaces    = (const InterfaceInfo[]) {
          { INTERFACE_CONVENTIONAL_PCI_DEVICE },
-@@ -730,9 +818,18 @@ static void via_isa_realize(PCIDevice *d, Error **errp)
+@@ -730,9 +820,18 @@ static void via_isa_realize(PCIDevice *d, Error **errp)
          return;
      }
  
@@ -2776,7 +2847,7 @@ index 99be41d0ad..0db17f1fda 100644
      i8257_dma_init(OBJECT(d), isa_bus, 0);
  
      /* RTC */
-@@ -749,7 +846,8 @@ static void via_isa_realize(PCIDevice *d, Error **errp)
+@@ -749,7 +848,8 @@ static void via_isa_realize(PCIDevice *d, Error **errp)
      }
  
      /* Super I/O */
@@ -2786,7 +2857,7 @@ index 99be41d0ad..0db17f1fda 100644
          return;
      }
  
-@@ -764,8 +862,24 @@ static void via_isa_realize(PCIDevice *d, Error **errp)
+@@ -764,8 +864,24 @@ static void via_isa_realize(PCIDevice *d, Error **errp)
      }
  
      /* Functions 2-3: USB Ports */
@@ -2813,7 +2884,7 @@ index 99be41d0ad..0db17f1fda 100644
          if (!qdev_realize(DEVICE(&s->uhci[i]), BUS(pci_bus), errp)) {
              return;
          }
-@@ -776,6 +890,8 @@ static void via_isa_realize(PCIDevice *d, Error **errp)
+@@ -776,6 +892,8 @@ static void via_isa_realize(PCIDevice *d, Error **errp)
      if (!qdev_realize(DEVICE(&s->pm), BUS(pci_bus), errp)) {
          return;
      }
@@ -2822,7 +2893,23 @@ index 99be41d0ad..0db17f1fda 100644
  
      /* Function 5: AC97 Audio */
      qdev_prop_set_int32(DEVICE(&s->ac97), "addr", d->devfn + 5);
-@@ -799,7 +915,7 @@ static void vt82c686b_write_config(PCIDevice *d, uint32_t addr,
+@@ -784,9 +902,12 @@ static void via_isa_realize(PCIDevice *d, Error **errp)
+     }
+ 
+     /* Function 6: MC97 Modem */
+-    qdev_prop_set_int32(DEVICE(&s->mc97), "addr", d->devfn + 6);
+-    if (!qdev_realize(DEVICE(&s->mc97), BUS(pci_bus), errp)) {
+-        return;
++    if (s->mc97_enabled) {
++        object_initialize_child(OBJECT(s), "mc97", &s->mc97, TYPE_VIA_MC97);
++        qdev_prop_set_int32(DEVICE(&s->mc97), "addr", d->devfn + 6);
++        if (!qdev_realize(DEVICE(&s->mc97), BUS(pci_bus), errp)) {
++            return;
++        }
+     }
+ }
+ 
+@@ -799,7 +920,7 @@ static void vt82c686b_write_config(PCIDevice *d, uint32_t addr,
  
      trace_via_isa_write(addr, val, len);
      pci_default_write_config(d, addr, val, len);
@@ -2831,7 +2918,7 @@ index 99be41d0ad..0db17f1fda 100644
          /* BIT(1): enable or disable superio config io ports */
          via_superio_io_enable(&s->via_sio, val & BIT(1));
      }
-@@ -829,8 +945,14 @@ static void vt82c686b_init(Object *obj)
+@@ -829,8 +950,14 @@ static void vt82c686b_init(Object *obj)
  {
      ViaISAState *s = VIA_ISA(obj);
  
@@ -2846,7 +2933,7 @@ index 99be41d0ad..0db17f1fda 100644
  }
  
  static void vt82c686b_class_init(ObjectClass *klass, const void *data)
-@@ -868,7 +990,7 @@ static void vt8231_write_config(PCIDevice *d, uint32_t addr,
+@@ -868,7 +995,7 @@ static void vt8231_write_config(PCIDevice *d, uint32_t addr,
  
      trace_via_isa_write(addr, val, len);
      pci_default_write_config(d, addr, val, len);
@@ -2855,7 +2942,7 @@ index 99be41d0ad..0db17f1fda 100644
          /* BIT(2): enable or disable superio config io ports */
          via_superio_io_enable(&s->via_sio, val & BIT(2));
      }
-@@ -894,8 +1016,14 @@ static void vt8231_init(Object *obj)
+@@ -894,8 +1021,14 @@ static void vt8231_init(Object *obj)
  {
      ViaISAState *s = VIA_ISA(obj);
  
@@ -2870,7 +2957,7 @@ index 99be41d0ad..0db17f1fda 100644
  }
  
  static void vt8231_class_init(ObjectClass *klass, const void *data)
-@@ -925,6 +1053,124 @@ static const TypeInfo vt8231_isa_info = {
+@@ -925,6 +1058,124 @@ static const TypeInfo vt8231_isa_info = {
  };
  
  
@@ -2995,7 +3082,7 @@ index 99be41d0ad..0db17f1fda 100644
  static void vt82c686b_register_types(void)
  {
      type_register_static(&via_pm_info);
-@@ -936,6 +1182,7 @@ static void vt82c686b_register_types(void)
+@@ -936,6 +1187,7 @@ static void vt82c686b_register_types(void)
      type_register_static(&via_isa_info);
      type_register_static(&vt82c686b_isa_info);
      type_register_static(&vt8231_isa_info);

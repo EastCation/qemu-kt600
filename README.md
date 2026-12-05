@@ -117,6 +117,17 @@ qemu-system-x86_64 -M kt600 -bios bios.bin -m 512 -audio sdl \
 `-audio wav,path=out.wav` 便于抓取输出。装完驱动后设备管理器中的
 “多媒体音频控制器”即消失，系统声音可正常播放。
 
+VT8237 的 MC'97 调制解调器 codec（功能 6，`1106:3068`）只是一个
+占位设备：Windows 没有对应驱动，Linux `via82xx_modem` 也要求完整的
+codec 模拟，所以两边都用不起来。若不想在设备管理器里看到它，可以
+关掉：
+
+```bash
+qemu-system-x86_64 -M kt600,mc97=off ...
+```
+
+默认仍为 `mc97=on`，与原板一致；`-M kt600,help` 可查看该选项。
+
 ### 拨号调制解调器（`hayes-modem`）
 
 `kt600` 附带一个 Hayes 兼容的内置调制解调器：它是标准 16550 串口 +

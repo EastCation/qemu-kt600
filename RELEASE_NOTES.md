@@ -26,6 +26,11 @@ Update 2026-12-05
   LCP/IPCP and no authentication.  Each instance has its own Slirp network
   (`10.0.3.0/24`: host `10.0.3.2`, guest `10.0.3.15`, DNS `10.0.3.3`).
   Runtime scripts now pass `-serial null` and the modem.
+- Machine option `mc97`: `-M kt600,mc97=off` hides the VT8237 MC'97
+  modem codec (PCI function 6, `1106:3068`).  It is only a placeholder
+  (no Windows driver, and Linux `via82xx_modem` needs full codec
+  emulation), so it can be removed from the device tree.  Default is
+  `mc97=on`, matching real hardware.
 
 Tested
 ------
@@ -77,7 +82,7 @@ nothing so it continues from the hard disk.
 Runtime includes `SDL2.dll` (the bundled QEMU links SDL2; `SDL3.dll` is also
 present for builds that need it).
 
-SHA-256: `3a0950eea2fd809131f062ef01addabe0998541a17ce9469490ebd555c1788f6`
+SHA-256: `553e0f6f11c068466a86f1276ede30712c98968bd71c66a0354a240f63356a1c`
 
 Build
 -----
