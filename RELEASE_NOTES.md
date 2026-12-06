@@ -1,3 +1,52 @@
+MoeRain C-KT600L — QEMU `kt600` v0.4.5
+========================================
+
+Adds a Silicon Image SiI3114 4-port SATA controller. Disks attached to
+it are bootable through the card's own option ROM.
+
+新增（v0.4.5）
+--------------
+
+- **新增 Silicon Image SiI3114 4 口 SATA 控制器**（`-device sii3114`，
+  PCI `1095:3114`）：
+  - BAR5 为 0x400 字节 MMIO，BAR0–4 为 I/O 别名；四个 SATA 口对应
+    总线 `sata2.0`–`sata2.3`，每口一个磁盘。
+  - 实现四个独立 taskfile、BMDMA/BMDMA2、SStatus/SControl/SError、
+    SIEN、传输模式、FIFO、confstat 和四路中断合并。
+  - 兼容卡的 BIOS 合并模式：option ROM 把口 0/2 当作通道 0 的主/从，
+    口 1/3 当作通道 1 的主/从，用 device/head 的 DEV 位选择；Linux
+    `sata_sil` 等原生驱动仍使用 0x80/0xC0/0x280/0x2C0 四个独立
+    taskfile。
+  - BMDMA2 命令字节可写：Linux 驱动通过它启动 DMA。
+  - **已验证**：SeaAwardBIOS 经 SiI3114 的 option ROM（5.5.00）从
+    `sata2.0`–`sata2.3` 四个口分别启动（自写引导扇区输出
+    `SII3114-BOOT-OK`）；空盘时报 “not a bootable disk”。
+  - Linux Alpine 6.6 下 `sata_sil` 同时识别四个口，四盘 DMA 读取无
+    超时/错误。
+- option ROM 仍**不随包提供**（Silicon Image 版权 BIOS），使用
+  `-device sii3114,romfile=...` 指定；Windows XP/2000 从该卡启动还需
+  自备 SiI3114 驱动。
+- `qemu-kt600.patch` 更新：新增 `hw/ide/sii3114.c`，并修改
+  `hw/ide/Kconfig`、`hw/ide/meson.build`、`hw/i386/Kconfig`。
+- `kt600-runtime-win64.zip` 更新 QEMU 可执行文件与 README。
+- `OVMF-IA32.fd`、`edk2-kt600-ia32.patch`、`qemu-voodoo3.patch`、
+  `seaawardbios-kt600.patch` 和 `bios.bin` 与 v0.4.4 相同。
+
+Assets
+------
+- `qemu-kt600.patch` - apply to QEMU **v11.2.0-rc3** (`f210851c08`).
+- `qemu-voodoo3.patch` - optional 3dfx Voodoo3/Banshee PCI device
+  (ported from 86Box, GPL-2.0-or-later). Adds `voodoo3` and `voodoo3-vga`.
+- `seaawardbios-kt600.patch` - apply to
+  [SeaAwardBIOS](https://github.com/EastCation/SeaAwardBIOS).
+- `edk2-kt600-ia32.patch` - apply to
+  [EastCation/moerain-ovmf](https://github.com/EastCation/moerain-ovmf)
+  (`moerain`, `55b2bd600e`) to build the 32-bit UEFI firmware.
+- `bios.bin` - prebuilt SeaAwardBIOS firmware (262144 bytes).
+- `OVMF-IA32.fd` - prebuilt 32-bit UEFI firmware (4 MB, with Voodoo3 GOP).
+- `kt600-runtime-win64.zip` - portable Windows runtime (~ 81 MB).
+- `SHA256SUMS.txt` - hashes of the assets above.
+
 MoeRain C-KT600L — QEMU `kt600` v0.4.4
 ========================================
 

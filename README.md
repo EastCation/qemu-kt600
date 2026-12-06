@@ -19,6 +19,7 @@
 | ACPI（VIA PM / PIRQ） | ✅ 无 Error/Warning，link 10/10/11/11 |
 | PS/2 键盘 / 鼠标 | ✅ 已验证 |
 | SATA（VT6420，`sata_via` / `viamraid`） | ✅ Linux 链路 up；Windows `viamraid` 驱动正常启动（BAR5 为 I/O 空间，单盘可用）；ReactOS 0.4.15 安装程序可进入 usetup |
+| SiI3114 4 口 SATA（可选，BIOS 启动） | ✅ 四个口均可由卡上 option ROM 启动；Linux `sata_sil` 四盘原生模式已验证 |
 | USB 2.0（3×UHCI + 1×EHCI） | ✅ 4 个总线，设备枚举正常 |
 | AC'97 音频 | ✅ VIA WDM 驱动可安装、编解码器有实际寄存器活动（默认 `-audio sdl`） |
 | 串口 ×2 / 并口 / 软驱 | ✅ 已验证 |
@@ -35,6 +36,8 @@
 - **南桥**：VT8237 ISA `1106:3227`
 - **IDE**：VT82C586B `1106:0571`（`pata_via`，两个通道）
 - **SATA**：VT6420 `1106:3149`（`sata_via`）
+- **SATA（可选）**：Silicon Image SiI3114 `1095:3114`（4 口，总线
+  `sata2.0`–`sata2.3`；BIOS 启动需用 `romfile=` 提供卡的 option ROM）
 - **USB**：3× UHCI `1106:3038` + 1× EHCI `1106:3104`（EHCI 6 端口，UHCI 为其 companion）
 - **音频**：VT8237 AC'97 `1106:3059` + MC'97 `1106:3068`
 - **网卡**：Realtek RTL8139（默认）
@@ -171,6 +174,36 @@ qemu-system-x86_64 \
   -drive if=none,id=sata0,format=raw,file=sata.img \
   -device ide-hd,drive=sata0,bus=sata.0
 ```
+
+### Silicon Image SiI3114（可选，BIOS 启动 SATA 盘）
+
+`kt600` 还内建一颗 Silicon Image SiI3114（PCI `1095:3114`）4 口 SATA
+控制器，四个口分别对应总线 `sata2.0`–`sata2.3`，与主板自带的 VT6420
+相互独立。用卡上的 option ROM 可以让 BIOS 从这些磁盘启动：
+
+```bash
+qemu-system-x86_64 \
+  -M kt600 -bios bios.bin -m 512 \
+  -device sii3114,id=sata2,romfile=/path/to/b5500.bin \
+  -drive if=none,id=s0,format=raw,file=disk0.img \
+  -device ide-hd,drive=s0,bus=sata2.0 \
+  -drive if=none,id=s2,format=raw,file=disk2.img \
+  -device ide-hd,drive=s2,bus=sata2.2 \
+  -boot order=c
+```
+
+- **ROM 不随仓库/发行包提供**：请在 `romfile=` 中指定自备的 SiI3114
+  BIOS。已验证的是 Silicon Image SiI3114 BIOS **5.5.00**
+  （`b5500.bin`，131072 字节）；该文件版权归 Silicon Image。
+- BIOS / option ROM 使用合并模式把四个口呈现为两个 IDE 通道：口 0/2
+  是通道 0 的主/从，口 1/3 是通道 1 的主/从，由 device/head 的 DEV
+  位选择；只接一个盘时任意口都可启动。Linux `sata_sil` 等原生驱动
+  使用 0x80/0xC0/0x280/0x2C0 四个独立 taskfile，无需特殊设置。
+- 已验证 SeaAwardBIOS 经卡上 ROM 的 Int13 从 `sata2.0`–`sata2.3`
+  分别启动（四个口各测一次）；Alpine Linux 6.6 下 `sata_sil` 能同时
+  识别四个口并正常 DMA 读取。
+- Windows XP / 2000 从该卡启动时，安装阶段需要按 F6 提供 SiI3114
+  驱动（Windows 不自带，本包不附带）。
 
 ### 32 位 UEFI 启动
 
@@ -313,13 +346,17 @@ qemu-system-x86_64 -M kt600 -bios bios.bin -m 512 \
 - **北桥**：KT600 用 i440fx 子类实现（PCI ID 为 `1106:3189`），影子寄存器沿用
   i440fx 的 PAM（0x59），而非真实的 VIA 北桥寄存器。
 - **电源管理**：复用 VT82C686B 的 VIA PM，而非 VT8237 的完整实现。
-- **SATA**：采用 VT6420 寄存器布局（BAR5 为 256 字节 I/O 窗口，两个 SATA
+- **SATA（VT6420）**：采用 VT6420 寄存器布局（BAR5 为 256 字节 I/O 窗口，两个 SATA
   端口各占 128 字节），以便 `sata_via` 的 vt6420 驱动与 Windows `viamraid`
   驱动绑定。Windows 驱动用 `IN`/`OUT` 访问 SStatus/SControl，因此 BAR5 必须
   声明为 I/O 空间；若声明为 MMIO，`IN` 会读到 `0xff`（DET=0xf），驱动会
   误判每个通道都有设备并最终以 Code 10 失败。两个 SATA 通道共享一条 PCI
   INTx，机型复位时随 PIRQ 路由把 IRQ 10/11 设为电平触发（8259 ELCR），
   与真实 BIOS 的行为一致。
+- **SATA（SiI3114）**：寄存器布局按 Linux `sata_sil` 的 `sil_port[]`
+  实现；BIOS 合并模式按 device/head 的 DEV 位把 0x80/0xC0 映射到
+  口 0/1 或 2/3。SStatus 在接盘时固定返回 0x113，未做真实的链路
+  训练/错误注入。option ROM 与 Windows 驱动均需自备。
 - **USB**：EHCI/UHCI companion 拓扑按 VT8237 组织，但控制器模型来自通用 EHCI/UHCI。
 - **MPU-401**：实现 UART 模式与 MIDI 输出，智能模式只处理常用的复位、
   UART 切换和版本查询；没有 MIDI IN，也没有宿主 MIDI 输入的转发。
