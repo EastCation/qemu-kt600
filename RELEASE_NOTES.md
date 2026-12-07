@@ -1,3 +1,63 @@
+MoeRain C-KT600L × QEMU `kt600` v0.4.7
+========================================
+
+Adds CD-DA (audio CD) support: CUE/BIN and Alcohol MDS/MDF images can be
+attached to the IDE CD-ROM and played from Windows.
+
+修复 / 更新（v0.4.7）
+----------------------
+
+- **新增 CD-DA（音频 CD）支持**，可以直接把音频 CD 镜像挂到光驱：
+  - 新的块格式驱动 `cdda`，支持 CUE/BIN（`AUDIO`、`MODE1/2048`、
+    `MODE1/2352`、`MODE2/2336`、`MODE2/2352`，以及同一 BIN 内的
+    混合模式）和 Alcohol 120% MDS/MDF。
+  - 描述文件可自动识别，直接 `-cdrom music.cue` 或
+    `-cdrom music.mds` 即可，无需手动指定 `format=cdda`。
+  - 整张光盘仍以 2048 字节逻辑扇区呈现：数据轨道可正常读文件和
+    启动；音频轨道与 pregap 在该视图中读出为 0。
+  - 实现 ATAPI MMC 音频命令：`READ TOC`（格式 0/1/2，含 A0/A1/A2
+    与 lead-out）、`READ DISC INFORMATION`、`READ SUBCHANNEL`
+    （格式 0/1/2）、`READ CD (0xBE)`（含 2352 字节原始音频）、
+    `SEEK`、`PLAY AUDIO`（10/MSF/TRACK-INDEX/12）、`PAUSE/RESUME`
+    与 `STOP`。
+  - **数字播放**：Windows Me 的 WMP7 使用 `READ CD` 读取 2352 字节
+    原始音频，经 guest 的 AC'97 输出，音量/静音由 guest 混音器控制。
+  - **模拟播放**：`PLAY AUDIO` 路径的声音由宿主音频后端直接播放，
+    用 `ide-cd` 的 `audiodev=` 选择后端（省略时使用 `-audio` 的
+    默认后端）。
+  - 修复 CUE 混合模式镜像的字节偏移：同一个 BIN 里 MODE1/2048 数据
+    轨与 2352 字节音频轨按各自扇区大小累加偏移；此前会把整个文件按
+    单一扇区大小折算，导致后续轨道位置错误。
+  - 已验证：Windows Me + WMP7 读出 8 轨音频 CD 的完整 TOC 并正常
+    播放、暂停/继续/停止；合成的 CUE/MDS 测试盘在 guest 内录到的
+    PCM 频率与镜像内容一致（440 Hz / 880 Hz），混合模式盘的 TOC、
+    2048 字节数据读取与音频播放也都正常。
+- `qemu-kt600.patch` 更新：新增 `block/cdda.c`、`include/block/cdda.h`、
+  `hw/ide/cdda.c`，并修改 `hw/ide/atapi.c`、`hw/ide/core.c`、
+  `hw/ide/ide-dev.c`、`hw/ide/ide-internal.h`、
+  `include/hw/ide/ide-dev.h`、`block/meson.build`、
+  `hw/ide/meson.build`、`tests/qtest/ide-test.c`；其余文件与 v0.4.6
+  相同。
+- `kt600-runtime-win64.zip` 已更新（新的 QEMU 可执行文件、README 及
+  音频 CD 用法说明）。
+- `OVMF-IA32.fd`、`edk2-kt600-ia32.patch`、`qemu-voodoo3.patch`、
+  `seaawardbios-kt600.patch`、`bios.bin` 与 v0.4.6 相同。
+
+Assets
+------
+- `qemu-kt600.patch` - apply to QEMU **v11.2.0-rc3** (`f210851c08`).
+- `qemu-voodoo3.patch` - optional 3dfx Voodoo3/Banshee PCI device
+  (ported from 86Box, GPL-2.0-or-later). Adds `voodoo3` and `voodoo3-vga`.
+- `seaawardbios-kt600.patch` - apply to
+  [SeaAwardBIOS](https://github.com/EastCation/SeaAwardBIOS).
+- `edk2-kt600-ia32.patch` - apply to
+  [EastCation/moerain-ovmf](https://github.com/EastCation/moerain-ovmf)
+  (`moerain`, `55b2bd600e`) to build the 32-bit UEFI firmware.
+- `bios.bin` - prebuilt SeaAwardBIOS firmware (262144 bytes).
+- `OVMF-IA32.fd` - prebuilt 32-bit UEFI firmware (4 MB, with Voodoo3 GOP).
+- `kt600-runtime-win64.zip` - portable Windows runtime (~ 83 MB).
+- `SHA256SUMS.txt` - hashes of the assets above.
+
 MoeRain C-KT600L × QEMU `kt600` v0.4.6
 ========================================
 

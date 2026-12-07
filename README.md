@@ -22,6 +22,7 @@
 | SiI3114 4 口 SATA（可选，BIOS 启动） | ✅ 四个口均可由卡上 option ROM 启动；Linux `sata_sil` 四盘原生模式已验证 |
 | USB 2.0（3×UHCI + 1×EHCI） | ✅ 4 个总线，设备枚举正常 |
 | AC'97 音频 | ✅ VIA WDM 驱动可安装、编解码器有实际寄存器活动（默认 `-audio sdl`） |
+| CD-DA 音频 CD（CUE/BIN、MDS/MDF） | ✅ 数据轨道可读；Windows Me 中 WMP7 数字播放、暂停/继续/停止已实测 |
 | 串口 ×2 / 并口 / 软驱 | ✅ 已验证 |
 | 拨号调制解调器（`hayes-modem`，内置 Slirp） | ✅ Windows 2000 拨 `0` 成功；Linux `pppd` 已验证 |
 | MPU-401 MIDI（`mpu401`，宿主 WinMM 输出） | ✅ 复位 / UART / running status / SysEx 已测，MIDI 消息已送达宿主设备 |
@@ -40,6 +41,7 @@
   `sata2.0`–`sata2.3`；BIOS 启动需用 `romfile=` 提供卡的 option ROM）
 - **USB**：3× UHCI `1106:3038` + 1× EHCI `1106:3104`（EHCI 6 端口，UHCI 为其 companion）
 - **音频**：VT8237 AC'97 `1106:3059` + MC'97 `1106:3068`
+- **光驱**：IDE 从盘（`ide.1`），支持数据 CD、CUE/BIN 与 MDS/MDF 音频 CD
 - **网卡**：Realtek RTL8139（默认）
 - **调制解调器**：可选 Hayes 兼容 `hayes-modem`，接在 COM1–COM4 之一（默认 COM2），
   内置 AT 命令 + PPP + 独立 Slirp（`10.0.3.0/24`）
@@ -261,6 +263,62 @@ qemu-system-x86_64 -M kt600,mc97=off ...
 ```
 
 默认仍为 `mc97=on`，与原板一致；`-M kt600,help` 可查看该选项。
+
+### CD 音频（音频 CD）
+
+本 fork 新增了 `cdda` 块格式驱动，可以直接挂载音频 CD 镜像：
+
+- **CUE/BIN**：支持 `AUDIO`、`MODE1/2048`、`MODE1/2352`、
+  `MODE2/2336`、`MODE2/2352`，以及同一 BIN 内的**混合模式**
+  （数据轨 + 音频轨）。
+- **Alcohol 120% MDS/MDF**：读取 MDS 中的会话/轨道表与 MDF 原始扇区。
+
+描述文件可以被自动识别，因此直接当光驱用即可：
+
+```bash
+qemu-system-x86_64 -M kt600 -bios bios.bin -m 512 -audio sdl \
+  -cdrom /path/to/music.cue ...
+```
+
+或者显式指定格式与后端：
+
+```bash
+qemu-system-x86_64 -M kt600 -bios bios.bin -m 512 -audio sdl \
+  -drive if=none,id=cd0,format=cdda,file=/path/to/music.mds \
+  -device ide-cd,drive=cd0,bus=ide.1,audiodev=cd \
+  -audiodev sdl,id=cd ...
+```
+
+要点：
+
+- **数字播放**：Windows Me 的 Windows Media Player 7 会用 ATAPI
+  `READ CD (0xBE)` 以 2352 字节原始扇区读取音频，再交给 guest 的
+  AC'97 输出。也就是说，音量/静音由 guest 的混音器控制，与真实光驱
+  的数字输出一致。
+- **模拟播放**：`PLAY AUDIO` 系列命令与 `PAUSE/RESUME`、`STOP` 也已
+  实现。这条路径的声音直接由宿主机后端播放，用 `ide-cd` 的
+  `audiodev=` 选择后端（不写时使用 `-audio` 的默认后端），不经过
+  guest 的 AC'97 混音器。
+- 已实现 `READ TOC` 的格式 0/1/2（含 A0/A1/A2 与 lead-out）、
+  `READ DISC INFORMATION`、`READ SUBCHANNEL`（格式 0/1/2）、
+  `READ CD`、`SEEK` 等命令；TOC 时间、轨道控制位（数据/音频）、
+  暂停与播放状态均按 MMC 规范返回。
+- 整张光盘仍以 2048 字节逻辑扇区呈现：数据轨道可以正常读文件和
+  启动；音频轨道与预间隙（pregap）在 2048 字节视图里读出为 0。
+- 预间隙：CUE 中 `INDEX 00` 的数据在 BIN 内时可直接读出；MDS 的
+  pregap 不在 MDF 内，按规范以静音扇区补齐。
+- 可用 `qemu-img info -f cdda disc.cue` 检查解析出的总扇区数：
+
+  ```bash
+  qemu-img info -f cdda music.cue
+  # file format: cdda
+  # virtual size: ...
+  ```
+
+- 已验证：Windows Me + WMP7 能读出 8 轨音频 CD 的完整 TOC 并播放；
+  暂停/继续/停止、轨道跳转正常。合成的 CUE/MDS 测试盘（440 Hz /
+  880 Hz 正弦）在 guest 内录到的 PCM 频率与镜像内容一致，确认
+  MDS/MDF 偏移与 CUE 混合模式偏移都正确。
 
 ### MPU-401 MIDI（可选）
 

@@ -1,3 +1,1198 @@
+diff --git a/block/cdda.c b/block/cdda.c
+new file mode 100644
+index 0000000000..1a1c525755
+--- /dev/null
++++ b/block/cdda.c
+@@ -0,0 +1,1177 @@
++/*
++ * CD-DA (audio CD) disc image format driver
++ *
++ * A read-only block format driver wrapping CUE/BIN and Alcohol MDS/MDF
++ * images.  The whole disc is presented as 2048-byte logical sectors so that
++ * the normal ATAPI data path keeps working for data tracks; audio tracks (and
++ * virtual pregaps) read back as zeroes.  The real track table and raw
++ * 2352-byte sectors are exposed through include/block/cdda.h for the CD audio
++ * command set.
++ *
++ * This is part of a personal, non-upstreamed QEMU fork.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/bswap.h"
++#include "qemu/error-report.h"
++#include "qemu/module.h"
++#include "qemu/thread.h"
++#include "block/block_int.h"
++#include "block/block-io.h"
++#include "block/cdda.h"
++#include "qapi/error.h"
++
++#define CDDA_MAX_SHEET_SIZE (64 * 1024 * 1024)
++
++typedef struct CDDATrackInternal {
++    CDDATrackInfo info;
++    int file;
++    int64_t file_offset;    /* byte offset of INDEX 01 in the data file */
++    bool pregap_in_file;    /* pregap bytes are present in the data file */
++    int mode;               /* 1 or 2 for data tracks */
++} CDDATrackInternal;
++
++typedef struct BDRVCDDAState {
++    CDDATrackInternal *tracks;
++    int ntracks;
++    int64_t total_lba;
++    int *fds;
++    char **names;
++    int nfiles;
++    QemuMutex lock;
++} BDRVCDDAState;
++
++/* ------------------------------------------------------------------ */
++/* Parsing helpers                                                    */
++
++typedef struct ParseFile {
++    char *name;
++} ParseFile;
++
++typedef struct ParseTrack {
++    int number;
++    int file;
++    int64_t index0;     /* CUE: INDEX 00 frame; MDS: pregap frames */
++    int64_t index1;     /* CUE: INDEX 01 frame; MDS: track length frames */
++    int64_t abs_start;  /* MDS: absolute frame of the start of the pregap */
++    int64_t file_offset;/* byte offset of track data */
++    int64_t length;     /* track length in frames, excluding the pregap */
++    bool audio;
++    int sector_size;
++    int data_off;       /* offset of the 2048-byte payload in a raw sector */
++    int mode;
++    uint8_t adr_ctl;
++} ParseTrack;
++
++typedef struct ParseCtx {
++    ParseFile *files;
++    int nfiles;
++    ParseTrack *tracks;
++    int ntracks;
++} ParseCtx;
++
++static void parse_ctx_destroy(ParseCtx *pc)
++{
++    int i;
++
++    for (i = 0; i < pc->nfiles; i++) {
++        g_free(pc->files[i].name);
++    }
++    g_free(pc->files);
++    g_free(pc->tracks);
++    memset(pc, 0, sizeof(*pc));
++}
++
++static int parse_add_file(ParseCtx *pc, const char *name)
++{
++    int i;
++
++    for (i = 0; i < pc->nfiles; i++) {
++        if (!strcmp(pc->files[i].name, name)) {
++            return i;
++        }
++    }
++    pc->files = g_renew(ParseFile, pc->files, pc->nfiles + 1);
++    pc->files[pc->nfiles].name = g_strdup(name);
++    return pc->nfiles++;
++}
++
++static ParseTrack *parse_add_track(ParseCtx *pc)
++{
++    ParseTrack *t;
++
++    pc->tracks = g_renew(ParseTrack, pc->tracks, pc->ntracks + 1);
++    t = &pc->tracks[pc->ntracks++];
++    memset(t, 0, sizeof(*t));
++    t->number = pc->ntracks;
++    t->file = -1;
++    t->index0 = -1;
++    t->index1 = -1;
++    t->sector_size = 2352;
++    return t;
++}
++
++/*
++ * Split a CUE line into whitespace separated tokens.  Double quotes group
++ * tokens and are removed.  Returns NULL when the line is exhausted.
++ */
++static char *cue_token(char **pp)
++{
++    char *p = *pp;
++    char *start;
++
++    while (*p == ' ' || *p == '\t') {
++        p++;
++    }
++    if (!*p || *p == '\r' || *p == '\n') {
++        *pp = p;
++        return NULL;
++    }
++    if (*p == '"') {
++        p++;
++        start = p;
++        while (*p && *p != '"') {
++            p++;
++        }
++        if (*p == '"') {
++            *p++ = '\0';
++        }
++        *pp = p;
++        return start;
++    }
++    start = p;
++    while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
++        p++;
++    }
++    if (*p) {
++        *p++ = '\0';
++    }
++    *pp = p;
++    return start;
++}
++
++static int cue_parse_msf(const char *s, int64_t *out)
++{
++    unsigned int m, sec, f;
++    uint64_t frames;
++    char extra;
++
++    if (sscanf(s, "%u:%u:%u%c", &m, &sec, &f, &extra) == 3) {
++        *out = (int64_t)m * 60 * 75 + (int64_t)sec * 75 + f;
++        return 0;
++    }
++    if (sscanf(s, "%" SCNu64 "%c", &frames, &extra) == 1) {
++        *out = frames;
++        return 0;
++    }
++    return -EINVAL;
++}
++
++static int cue_track_type(const char *type, ParseTrack *t)
++{
++    if (!g_ascii_strcasecmp(type, "AUDIO")) {
++        t->audio = true;
++        t->sector_size = 2352;
++        t->data_off = 0;
++        t->mode = 0;
++        t->adr_ctl = 0x10;
++        return 0;
++    }
++    t->audio = false;
++    t->adr_ctl = 0x14;
++    if (!g_ascii_strcasecmp(type, "MODE1/2048")) {
++        t->sector_size = 2048;
++        t->data_off = 0;
++        t->mode = 1;
++    } else if (!g_ascii_strcasecmp(type, "MODE1/2352")) {
++        t->sector_size = 2352;
++        t->data_off = 16;
++        t->mode = 1;
++    } else if (!g_ascii_strcasecmp(type, "MODE2/2336") ||
++               !g_ascii_strcasecmp(type, "CDI/2336")) {
++        t->sector_size = 2336;
++        t->data_off = 8;
++        t->mode = 2;
++    } else if (!g_ascii_strcasecmp(type, "MODE2/2352") ||
++               !g_ascii_strcasecmp(type, "CDI/2352")) {
++        t->sector_size = 2352;
++        t->data_off = 24;
++        t->mode = 2;
++    } else {
++        return -EINVAL;
++    }
++    return 0;
++}
++
++static int cdda_parse_cue(const char *buf, int64_t len, ParseCtx *pc,
++                          Error **errp)
++{
++    char *copy, *line, *next;
++    ParseTrack *cur = NULL;
++    int cur_file = -1;
++    int ret = 0;
++
++    copy = g_strndup(buf, len);
++    line = copy;
++    while (line && *line) {
++        char *cmd, *p;
++
++        next = strchr(line, '\n');
++        if (next) {
++            *next++ = '\0';
++        }
++        p = line;
++        cmd = cue_token(&p);
++        if (!cmd || cmd[0] == ';' || !g_ascii_strcasecmp(cmd, "REM")) {
++            line = next;
++            continue;
++        }
++
++        if (!g_ascii_strcasecmp(cmd, "FILE")) {
++            char *name = cue_token(&p);
++
++            if (!name) {
++                error_setg(errp, "cdda: malformed FILE in cue sheet");
++                ret = -EINVAL;
++                break;
++            }
++            cur_file = parse_add_file(pc, name);
++        } else if (!g_ascii_strcasecmp(cmd, "TRACK")) {
++            char *num = cue_token(&p);
++            char *type = cue_token(&p);
++            long n;
++
++            if (cur_file < 0 || !num || !type) {
++                error_setg(errp, "cdda: TRACK without FILE in cue sheet");
++                ret = -EINVAL;
++                break;
++            }
++            n = strtol(num, NULL, 10);
++            if (n < 1 || n > 99) {
++                error_setg(errp, "cdda: invalid track number %ld", n);
++                ret = -EINVAL;
++                break;
++            }
++            cur = parse_add_track(pc);
++            cur->number = n;
++            cur->file = cur_file;
++            if (cue_track_type(type, cur) < 0) {
++                error_setg(errp, "cdda: unsupported track type '%s'", type);
++                ret = -EINVAL;
++                break;
++            }
++        } else if (!g_ascii_strcasecmp(cmd, "INDEX")) {
++            char *idx = cue_token(&p);
++            char *pos = cue_token(&p);
++            int64_t frame;
++            long n;
++
++            if (!cur || !idx || !pos) {
++                error_setg(errp, "cdda: malformed INDEX in cue sheet");
++                ret = -EINVAL;
++                break;
++            }
++            n = strtol(idx, NULL, 10);
++            if (cue_parse_msf(pos, &frame) < 0) {
++                error_setg(errp, "cdda: invalid INDEX time '%s'", pos);
++                ret = -EINVAL;
++                break;
++            }
++            if (n == 0) {
++                cur->index0 = frame;
++            } else if (n == 1) {
++                cur->index1 = frame;
++            }
++        }
++        /* PREGAP, POSTGAP, FLAGS, CATALOG, TITLE, PERFORMER... ignored */
++
++        line = next;
++    }
++    g_free(copy);
++
++    if (ret == 0 && pc->ntracks == 0) {
++        error_setg(errp, "cdda: cue sheet contains no tracks");
++        ret = -EINVAL;
++    }
++    return ret;
++}
++
++/* ------------------------------------------------------------------ */
++/* MDS parsing                                                        */
++
++static int mds_track_mode(uint8_t mode, ParseTrack *t)
++{
++    switch (mode & 0x0f) {
++    case 0x00:
++    case 0x03:
++    case 0x07:
++        t->audio = false;
++        t->mode = 2;
++        break;
++    case 0x01:
++    case 0x09:
++        t->audio = true;
++        t->mode = 0;
++        break;
++    case 0x02:
++    case 0x0a:
++        t->audio = false;
++        t->mode = 1;
++        break;
++    case 0x04:
++    case 0x05:
++    case 0x0c:
++    case 0x0d:
++        t->audio = false;
++        t->mode = 2;
++        break;
++    default:
++        return -EINVAL;
++    }
++    return 0;
++}
++
++static char *mds_track_filename(const uint8_t *data, int64_t len,
++                                uint32_t footer_offset, const char *mds_name)
++{
++    uint32_t name_off;
++    uint32_t wide;
++    char *name = NULL;
++
++    if (footer_offset == 0 || (int64_t)footer_offset + 16 > len) {
++        goto fallback;
++    }
++    name_off = ldl_le_p(data + footer_offset);
++    wide = ldl_le_p(data + footer_offset + 4);
++    if (name_off == 0 || (int64_t)name_off >= len) {
++        goto fallback;
++    }
++    if (wide) {
++        name = g_utf16_to_utf8((const gunichar2 *)(data + name_off), -1,
++                               NULL, NULL, NULL);
++    } else {
++        name = g_strndup((const char *)(data + name_off), len - name_off);
++    }
++    if (!name || !name[0]) {
++        g_free(name);
++        goto fallback;
++    }
++    return name;
++
++fallback:
++    if (mds_name) {
++        const char *dot = strrchr(mds_name, '.');
++
++        if (dot) {
++            return g_strdup_printf("%.*s.mdf", (int)(dot - mds_name), mds_name);
++        }
++    }
++    return g_strdup("*.mdf");
++}
++
++static int cdda_parse_mds(const uint8_t *data, int64_t len,
++                          const char *mds_name, ParseCtx *pc, Error **errp)
++{
++    uint32_t sessions_off;
++    uint16_t nsessions;
++    int i, j, ret = 0;
++
++    if (len < 88 || memcmp(data, "MEDIA DESCRIPTOR", 16)) {
++        error_setg(errp, "cdda: not an MDS image");
++        return -EINVAL;
++    }
++    nsessions = lduw_le_p(data + 20);
++    sessions_off = ldl_le_p(data + 80);
++    if (nsessions == 0 || sessions_off == 0 ||
++        (int64_t)sessions_off + (int64_t)nsessions * 24 > len) {
++        error_setg(errp, "cdda: invalid MDS session table");
++        return -EINVAL;
++    }
++
++    for (i = 0; i < nsessions; i++) {
++        const uint8_t *sb = data + sessions_off + i * 24;
++        int64_t cursor = (int32_t)ldl_le_p(sb);
++        uint8_t nblocks = sb[10];
++        uint32_t tracks_off = ldl_le_p(sb + 20);
++
++        if (tracks_off == 0 ||
++            (int64_t)tracks_off + (int64_t)nblocks * 80 > len) {
++            error_setg(errp, "cdda: invalid MDS track table");
++            return -EINVAL;
++        }
++
++        for (j = 0; j < nblocks; j++) {
++            const uint8_t *tb = data + tracks_off + j * 80;
++            uint8_t mode = tb[0];
++            uint8_t subchannel = tb[1];
++            uint8_t point = tb[4];
++            uint32_t extra_off = ldl_le_p(tb + 12);
++            uint16_t sector_size = lduw_le_p(tb + 16);
++            uint64_t start_offset = ldq_le_p(tb + 40);
++            uint32_t footer_off = ldl_le_p(tb + 52);
++            uint32_t pregap = 0;
++            uint32_t length = 0;
++            char *fname;
++            ParseTrack *t;
++
++            if (point >= 0xa0) {
++                continue;   /* A0/A1/A2 pseudo tracks */
++            }
++            if (extra_off && (int64_t)extra_off + 8 <= len) {
++                pregap = ldl_le_p(data + extra_off);
++                length = ldl_le_p(data + extra_off + 4);
++            }
++            if (sector_size == 0) {
++                continue;
++            }
++            if (subchannel == 0x08 && sector_size > 96) {
++                sector_size -= 96;
++            }
++
++            t = parse_add_track(pc);
++            t->number = point;
++            t->abs_start = cursor;
++            t->index0 = pregap;
++            t->index1 = length;
++            t->length = length;
++            t->file_offset = start_offset;
++            t->sector_size = sector_size;
++            t->adr_ctl = tb[2];
++            if (mds_track_mode(mode, t) < 0) {
++                error_setg(errp, "cdda: unsupported MDS track mode 0x%02x",
++                           mode);
++                ret = -EINVAL;
++                goto out;
++            }
++            if (!t->audio) {
++                if (sector_size == 2352) {
++                    t->data_off = (t->mode == 1) ? 16 : 24;
++                } else if (sector_size == 2336) {
++                    t->data_off = 8;
++                }
++            }
++
++            fname = mds_track_filename(data, len, footer_off, mds_name);
++            t->file = parse_add_file(pc, fname);
++            g_free(fname);
++
++            cursor += pregap + length;
++        }
++    }
++
++out:
++    if (ret == 0 && pc->ntracks == 0) {
++        error_setg(errp, "cdda: MDS image contains no tracks");
++        ret = -EINVAL;
++    }
++    return ret;
++}
++
++/* ------------------------------------------------------------------ */
++/* Layout                                                             */
++
++static int64_t cdda_fd_size(BDRVCDDAState *s, int file)
++{
++    off_t cur, end;
++
++    if (file < 0 || file >= s->nfiles) {
++        return 0;
++    }
++    cur = lseek(s->fds[file], 0, SEEK_CUR);
++    end = lseek(s->fds[file], 0, SEEK_END);
++    if (cur >= 0) {
++        lseek(s->fds[file], cur, SEEK_SET);
++    }
++    return end < 0 ? 0 : (int64_t)end;
++}
++
++static int cdda_build_layout(BDRVCDDAState *s, ParseCtx *pc, bool is_mds,
++                             Error **errp)
++{
++    int64_t total = 0;
++    int64_t shift;
++    int i;
++
++    if (is_mds) {
++        shift = pc->tracks[0].abs_start + pc->tracks[0].index0;
++        for (i = 0; i < pc->ntracks; i++) {
++            ParseTrack *pt = &pc->tracks[i];
++            int64_t start = pt->abs_start + pt->index0;
++
++            pt->length = pt->index1;
++            s->tracks[i].info.number = pt->number;
++            s->tracks[i].info.audio = pt->audio;
++            s->tracks[i].info.adr_ctl = pt->adr_ctl;
++            s->tracks[i].info.mode = pt->mode;
++            s->tracks[i].info.sector_size = pt->sector_size;
++            s->tracks[i].info.start_lba = start - shift;
++            s->tracks[i].info.pregap = pt->index0;
++            s->tracks[i].info.length = pt->length;
++            s->tracks[i].pregap_in_file = false;
++            s->tracks[i].mode = pt->mode;
++            s->tracks[i].file = pt->file;
++            s->tracks[i].file_offset = pt->file_offset;
++            total = start + pt->length - shift;
++        }
++    } else {
++        int f;
++
++        /*
++         * CUE INDEX times are in CD frames (1/75 s), but a data track's
++         * frame occupies only sector_size bytes of the file.  Walk the
++         * tracks of every file in order and accumulate byte offsets, so
++         * mixed-mode images (MODE1/2048 data plus 2352-byte audio in one
++         * FILE) land on the right offsets.
++         */
++        for (f = 0; f < pc->nfiles; f++) {
++            int64_t byte_off = 0;
++            int64_t file_size = cdda_fd_size(s, f);
++
++            for (i = 0; i < pc->ntracks; i++) {
++                ParseTrack *pt = &pc->tracks[i];
++                int64_t start_frame, pregap, end_frame, len_frames;
++                int k;
++
++                if (pt->file != f) {
++                    continue;
++                }
++                if (pt->index1 < 0) {
++                    error_setg(errp, "cdda: track %d has no INDEX 01",
++                               pt->number);
++                    return -EINVAL;
++                }
++                start_frame = pt->index0 >= 0 ? pt->index0 : pt->index1;
++                if (start_frame < 0 || pt->index1 < start_frame) {
++                    error_setg(errp, "cdda: track %d has invalid INDEX",
++                               pt->number);
++                    return -EINVAL;
++                }
++                pregap = pt->index1 - start_frame;
++
++                end_frame = -1;
++                for (k = i + 1; k < pc->ntracks; k++) {
++                    ParseTrack *nt = &pc->tracks[k];
++
++                    if (nt->file == f) {
++                        end_frame = nt->index0 >= 0 ?
++                                    nt->index0 : nt->index1;
++                        break;
++                    }
++                }
++                if (end_frame < 0) {
++                    int64_t remain = file_size - byte_off -
++                                     pregap * pt->sector_size;
++
++                    if (remain < 0 || remain % pt->sector_size) {
++                        error_setg(errp,
++                                   "cdda: track %d length does not match file",
++                                   pt->number);
++                        return -EINVAL;
++                    }
++                    len_frames = remain / pt->sector_size;
++                } else {
++                    len_frames = end_frame - pt->index1;
++                }
++                if (len_frames < 0) {
++                    error_setg(errp, "cdda: track %d has negative length",
++                               pt->number);
++                    return -EINVAL;
++                }
++
++                pt->length = len_frames;
++                pt->file_offset = byte_off + pregap * pt->sector_size;
++                byte_off += (pregap + len_frames) * pt->sector_size;
++            }
++        }
++
++        for (i = 0; i < pc->ntracks; i++) {
++            ParseTrack *pt = &pc->tracks[i];
++            int64_t start_frame = pt->index0 >= 0 ?
++                                  pt->index0 : pt->index1;
++            int64_t pregap = pt->index1 - start_frame;
++
++            if (i == 0) {
++                /* Guest LBA 0 is INDEX 01 of the first track. */
++                s->tracks[i].info.start_lba = 0;
++                total = pt->length;
++            } else {
++                s->tracks[i].info.start_lba = total + pregap;
++                total += pregap + pt->length;
++            }
++            s->tracks[i].info.number = pt->number;
++            s->tracks[i].info.audio = pt->audio;
++            s->tracks[i].info.adr_ctl = pt->adr_ctl;
++            s->tracks[i].info.mode = pt->mode;
++            s->tracks[i].info.sector_size = pt->sector_size;
++            s->tracks[i].info.pregap = pregap;
++            s->tracks[i].info.length = pt->length;
++            s->tracks[i].pregap_in_file = pregap > 0;
++            s->tracks[i].mode = pt->mode;
++            s->tracks[i].file = pt->file;
++            s->tracks[i].file_offset = pt->file_offset;
++        }
++    }
++
++    s->total_lba = total > 0 ? total : 0;
++    return 0;
++}
++
++/* ------------------------------------------------------------------ */
++/* Host file access                                                   */
++
++static int cdda_read_file(BDRVCDDAState *s, int file, int64_t off,
++                          void *buf, int bytes)
++{
++    int ret;
++
++    if (file < 0 || file >= s->nfiles || off < 0) {
++        return -1;
++    }
++    qemu_mutex_lock(&s->lock);
++    if (lseek(s->fds[file], off, SEEK_SET) != off) {
++        qemu_mutex_unlock(&s->lock);
++        return -1;
++    }
++    ret = read(s->fds[file], buf, bytes);
++    qemu_mutex_unlock(&s->lock);
++    return ret < 0 ? -1 : ret;
++}
++
++static void cdda_fill_raw_header(uint8_t *buf, int64_t lba, int mode)
++{
++    int64_t v = lba + 150;
++
++    buf[0] = 0x00;
++    memset(buf + 1, 0xff, 10);
++    buf[11] = 0x00;
++    buf[12] = (v / (60 * 75)) & 0xff;
++    buf[13] = (v / 75) % 60;
++    buf[14] = v % 75;
++    buf[15] = mode == 1 ? 0x01 : 0x02;
++}
++
++/*
++ * Read the 2048-byte logical payload of an LBA.  Audio tracks and pregaps
++ * read back as zeroes.
++ */
++static void cdda_read_user(BlockDriverState *bs, int64_t lba, uint8_t *out)
++{
++    BDRVCDDAState *s = bs->opaque;
++    CDDATrackInternal *t = NULL;
++    uint8_t tmp[2352];
++    int i;
++    int64_t rel;
++
++    memset(out, 0, 2048);
++    for (i = 0; i < s->ntracks; i++) {
++        t = &s->tracks[i];
++        if (lba >= t->info.start_lba &&
++            lba < t->info.start_lba + t->info.length) {
++            break;
++        }
++    }
++    if (i == s->ntracks || t->info.audio) {
++        return;
++    }
++    if (t->info.sector_size > (int)sizeof(tmp)) {
++        return;
++    }
++    rel = lba - t->info.start_lba;
++    if (cdda_read_file(s, t->file,
++                       t->file_offset + rel * t->info.sector_size,
++                       tmp, t->info.sector_size) != t->info.sector_size) {
++        return;
++    }
++    switch (t->info.sector_size) {
++    case 2048:
++        memcpy(out, tmp, 2048);
++        break;
++    case 2352:
++        memcpy(out, tmp + (t->mode == 1 ? 16 : 24), 2048);
++        break;
++    case 2336:
++        memcpy(out, tmp + 8, 2048);
++        break;
++    default:
++        break;
++    }
++}
++
++static int cdda_read_track_raw(BDRVCDDAState *s, CDDATrackInternal *t,
++                               int64_t lba, uint8_t *buf, bool *audio)
++{
++    int64_t rel = lba - t->info.start_lba;
++    uint8_t tmp[2352];
++    int64_t off;
++
++    *audio = t->info.audio;
++    memset(buf, 0, 2352);
++
++    if (t->info.audio) {
++        if (t->info.sector_size == 2352) {
++            off = t->file_offset + rel * 2352;
++            cdda_read_file(s, t->file, off, buf, 2352);
++        }
++        return 0;
++    }
++
++    switch (t->info.sector_size) {
++    case 2352:
++        off = t->file_offset + rel * 2352;
++        cdda_read_file(s, t->file, off, buf, 2352);
++        break;
++    case 2336:
++        off = t->file_offset + rel * 2336;
++        if (cdda_read_file(s, t->file, off, tmp, 2336) == 2336) {
++            cdda_fill_raw_header(buf, lba, t->mode);
++            memcpy(buf + 16, tmp, 2336);
++        }
++        break;
++    case 2048:
++        off = t->file_offset + rel * 2048;
++        if (cdda_read_file(s, t->file, off, tmp, 2048) == 2048) {
++            cdda_fill_raw_header(buf, lba, t->mode);
++            memcpy(buf + 16, tmp, 2048);
++        }
++        break;
++    default:
++        break;
++    }
++    return 0;
++}
++
++/* ------------------------------------------------------------------ */
++/* Public helpers                                                     */
++
++bool cdda_is_cdda(BlockDriverState *bs)
++{
++    return bs && bs->drv && bs->drv->format_name &&
++           !strcmp(bs->drv->format_name, "cdda");
++}
++
++static BlockDriverState *cdda_find(BlockDriverState *bs, int depth)
++{
++    BlockDriverState *ret;
++
++    if (!bs || depth > 16) {
++        return NULL;
++    }
++    if (cdda_is_cdda(bs)) {
++        return bs;
++    }
++    if (bs->backing) {
++        ret = cdda_find(bs->backing->bs, depth + 1);
++        if (ret) {
++            return ret;
++        }
++    }
++    if (bs->file) {
++        ret = cdda_find(bs->file->bs, depth + 1);
++        if (ret) {
++            return ret;
++        }
++    }
++    return NULL;
++}
++
++BlockDriverState *cdda_find_node(BlockDriverState *bs)
++{
++    return cdda_find(bs, 0);
++}
++
++int cdda_get_track_count(BlockDriverState *bs)
++{
++    BDRVCDDAState *s;
++
++    if (!cdda_is_cdda(bs)) {
++        return -1;
++    }
++    s = bs->opaque;
++    return s->ntracks;
++}
++
++const CDDATrackInfo *cdda_get_track(BlockDriverState *bs, int index)
++{
++    BDRVCDDAState *s;
++
++    if (!cdda_is_cdda(bs)) {
++        return NULL;
++    }
++    s = bs->opaque;
++    if (index < 0 || index >= s->ntracks) {
++        return NULL;
++    }
++    return &s->tracks[index].info;
++}
++
++int64_t cdda_total_lba(BlockDriverState *bs)
++{
++    BDRVCDDAState *s;
++
++    if (!cdda_is_cdda(bs)) {
++        return -1;
++    }
++    s = bs->opaque;
++    return s->total_lba;
++}
++
++int cdda_lookup(BlockDriverState *bs, int64_t lba, int *track_no, int *index_no)
++{
++    BDRVCDDAState *s;
++    int i;
++
++    if (!cdda_is_cdda(bs)) {
++        return -1;
++    }
++    s = bs->opaque;
++    for (i = 0; i < s->ntracks; i++) {
++        CDDATrackInternal *t = &s->tracks[i];
++
++        if (lba >= t->info.start_lba &&
++            lba < t->info.start_lba + t->info.length) {
++            if (track_no) {
++                *track_no = t->info.number;
++            }
++            if (index_no) {
++                *index_no = 1;
++            }
++            return i;
++        }
++        if (t->info.pregap > 0 &&
++            lba >= t->info.start_lba - t->info.pregap &&
++            lba < t->info.start_lba) {
++            if (track_no) {
++                *track_no = t->info.number;
++            }
++            if (index_no) {
++                *index_no = 0;
++            }
++            return i;
++        }
++    }
++    return -1;
++}
++
++int cdda_read_raw(BlockDriverState *bs, int64_t lba, uint8_t *buf, bool *audio)
++{
++    BDRVCDDAState *s;
++    int i;
++
++    if (!cdda_is_cdda(bs)) {
++        return -EINVAL;
++    }
++    s = bs->opaque;
++    if (audio) {
++        *audio = false;
++    }
++    for (i = 0; i < s->ntracks; i++) {
++        CDDATrackInternal *t = &s->tracks[i];
++
++        if (lba >= t->info.start_lba &&
++            lba < t->info.start_lba + t->info.length) {
++            return cdda_read_track_raw(s, t, lba, buf, audio);
++        }
++        if (t->info.pregap > 0 &&
++            lba >= t->info.start_lba - t->info.pregap &&
++            lba < t->info.start_lba) {
++            if (t->pregap_in_file && t->info.audio) {
++                int64_t rel = lba - t->info.start_lba;
++                int64_t off = t->file_offset + rel * 2352;
++
++                memset(buf, 0, 2352);
++                cdda_read_file(s, t->file, off, buf, 2352);
++                if (audio) {
++                    *audio = true;
++                }
++                return 0;
++            }
++            memset(buf, 0, 2352);
++            if (audio) {
++                *audio = t->info.audio;
++            }
++            return 0;
++        }
++    }
++    memset(buf, 0, 2352);
++    if (audio) {
++        *audio = true;
++    }
++    return 0;
++}
++
++/* ------------------------------------------------------------------ */
++/* Block driver                                                       */
++
++/*
++ * Replace a leading "*.<ext>" by the MDS file name with the given extension,
++ * matching libmirage's behaviour.
++ */
++static char *cdda_resolve_star(const char *name, const char *mds_name)
++{
++    const char *ext;
++    const char *base_end;
++    const char *mds_base;
++
++    if (name[0] != '*' || name[1] != '.' || !mds_name) {
++        return g_strdup(name);
++    }
++    ext = name + 2;
++    mds_base = strrchr(mds_name, '\\');
++    if (!mds_base) {
++        mds_base = strrchr(mds_name, '/');
++    }
++    mds_base = mds_base ? mds_base + 1 : mds_name;
++    base_end = strrchr(mds_base, '.');
++    if (!base_end) {
++        base_end = mds_base + strlen(mds_base);
++    }
++    return g_strdup_printf("%.*s.%s", (int)(base_end - mds_base), mds_base,
++                           ext);
++}
++
++static int cdda_probe(const uint8_t *buf, int buf_size, const char *filename)
++{
++    if (buf_size >= 16 && !memcmp(buf, "MEDIA DESCRIPTOR", 16)) {
++        return 100;
++    }
++    if (buf_size >= 4) {
++        int i = 0;
++
++        /* skip a UTF-8 BOM and white space */
++        if (buf_size >= 3 && buf[0] == 0xef && buf[1] == 0xbb &&
++            buf[2] == 0xbf) {
++            i = 3;
++        }
++        while (i < buf_size &&
++               (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' ||
++                buf[i] == '\n')) {
++            i++;
++        }
++        if (i + 5 <= buf_size &&
++            (!memcmp(buf + i, "FILE ", 5) ||
++             !memcmp(buf + i, "REM ", 4) ||
++             !memcmp(buf + i, "TRACK", 5))) {
++            return 50;
++        }
++    }
++    return 0;
++}
++
++static int cdda_open(BlockDriverState *bs, QDict *options, int flags,
++                     Error **errp)
++{
++    BDRVCDDAState *s = bs->opaque;
++    ParseCtx pc = { 0 };
++    uint8_t *sheet = NULL;
++    int64_t size = 0;
++    char *dirname = NULL;
++    const char *base_name;
++    Error *local_err = NULL;
++    bool is_mds;
++    int i, ret = 0;
++
++    GLOBAL_STATE_CODE();
++
++    qemu_mutex_init(&s->lock);
++
++    ret = bdrv_open_file_child(NULL, options, "file", bs, errp);
++    if (ret < 0) {
++        return ret;
++    }
++
++    {
++        GRAPH_RDLOCK_GUARD_MAINLOOP();
++
++        size = bdrv_getlength(bs->file->bs);
++        if (size < 0) {
++            error_setg_errno(errp, -size, "cdda: cannot read image size");
++            return size;
++        }
++        if (size > CDDA_MAX_SHEET_SIZE) {
++            error_setg(errp, "cdda: disc description is too large");
++            return -EFBIG;
++        }
++        sheet = g_malloc(size + 2);
++        memset(sheet, 0, size + 2);
++        if (size > 0) {
++            ret = bdrv_pread(bs->file, 0, size, sheet, 0);
++            if (ret < 0) {
++                error_setg_errno(errp, -ret,
++                                 "cdda: cannot read disc description");
++                g_free(sheet);
++                return ret;
++            }
++        }
++        dirname = bdrv_dirname(bs->file->bs, &local_err);
++        if (!dirname) {
++            error_free(local_err);
++            local_err = NULL;
++        }
++    }
++
++    base_name = strrchr(bs->filename, '\\');
++    if (!base_name) {
++        base_name = strrchr(bs->filename, '/');
++    }
++    base_name = base_name ? base_name + 1 : bs->filename;
++
++    is_mds = size >= 16 && !memcmp(sheet, "MEDIA DESCRIPTOR", 16);
++    if (is_mds) {
++        ret = cdda_parse_mds(sheet, size, base_name, &pc, errp);
++    } else {
++        ret = cdda_parse_cue((const char *)sheet, size, &pc, errp);
++    }
++    if (ret < 0) {
++        goto out;
++    }
++
++    if (pc.nfiles == 0) {
++        error_setg(errp, "cdda: no data file referenced");
++        ret = -EINVAL;
++        goto out;
++    }
++
++    s->nfiles = pc.nfiles;
++    s->fds = g_new0(int, s->nfiles);
++    s->names = g_new0(char *, s->nfiles);
++    for (i = 0; i < s->nfiles; i++) {
++        s->fds[i] = -1;
++    }
++
++    for (i = 0; i < pc.nfiles; i++) {
++        char *resolved;
++        char *path;
++        int fd;
++
++        resolved = cdda_resolve_star(pc.files[i].name, base_name);
++        if (path_is_absolute(resolved)) {
++            path = g_strdup(resolved);
++        } else if (dirname) {
++            path = g_build_filename(dirname, resolved, NULL);
++        } else {
++            path = g_strdup(resolved);
++        }
++        g_free(resolved);
++
++        fd = qemu_open_old(path, O_RDONLY | O_BINARY | O_LARGEFILE);
++        if (fd < 0) {
++            error_setg_errno(errp, errno, "cdda: cannot open '%s'", path);
++            g_free(path);
++            ret = -EINVAL;
++            goto out;
++        }
++        s->fds[i] = fd;
++        s->names[i] = g_strdup(pc.files[i].name);
++        g_free(path);
++    }
++
++    s->tracks = g_new0(CDDATrackInternal, pc.ntracks);
++    s->ntracks = pc.ntracks;
++
++    ret = cdda_build_layout(s, &pc, is_mds, errp);
++    if (ret < 0) {
++        goto out;
++    }
++
++    bs->total_sectors = s->total_lba * 4;
++
++out:
++    g_free(sheet);
++    g_free(dirname);
++    parse_ctx_destroy(&pc);
++    if (ret < 0) {
++        for (i = 0; i < s->nfiles; i++) {
++            if (s->fds && s->fds[i] >= 0) {
++                qemu_close(s->fds[i]);
++            }
++            g_free(s->names ? s->names[i] : NULL);
++        }
++        g_free(s->fds);
++        g_free(s->names);
++        g_free(s->tracks);
++        s->fds = NULL;
++        s->names = NULL;
++        s->tracks = NULL;
++        s->nfiles = 0;
++        s->ntracks = 0;
++    }
++    return ret;
++}
++
++static void cdda_close(BlockDriverState *bs)
++{
++    BDRVCDDAState *s = bs->opaque;
++    int i;
++
++    for (i = 0; i < s->nfiles; i++) {
++        if (s->fds && s->fds[i] >= 0) {
++            qemu_close(s->fds[i]);
++        }
++        g_free(s->names ? s->names[i] : NULL);
++    }
++    g_free(s->fds);
++    g_free(s->names);
++    g_free(s->tracks);
++    s->fds = NULL;
++    s->names = NULL;
++    s->tracks = NULL;
++    s->nfiles = 0;
++    s->ntracks = 0;
++    qemu_mutex_destroy(&s->lock);
++}
++
++static int coroutine_fn GRAPH_RDLOCK
++cdda_co_preadv(BlockDriverState *bs, int64_t offset, int64_t bytes,
++               QEMUIOVector *qiov, BdrvRequestFlags flags)
++{
++    int64_t done = 0;
++
++    while (done < bytes) {
++        int64_t pos = offset + done;
++        int64_t lba = pos / 2048;
++        int in_sector = pos % 2048;
++        int chunk = MIN((int64_t)(2048 - in_sector), bytes - done);
++        uint8_t buf[2048];
++
++        cdda_read_user(bs, lba, buf);
++        qemu_iovec_from_buf(qiov, done, buf + in_sector, chunk);
++        done += chunk;
++    }
++    return 0;
++}
++
++static BlockDriver bdrv_cdda = {
++    .format_name         = "cdda",
++    .instance_size       = sizeof(BDRVCDDAState),
++    .bdrv_probe          = cdda_probe,
++    .bdrv_open           = cdda_open,
++    .bdrv_close          = cdda_close,
++    .bdrv_child_perm     = bdrv_default_perms,
++    .bdrv_co_preadv      = cdda_co_preadv,
++    .is_format           = true,
++};
++
++static void bdrv_cdda_init(void)
++{
++    bdrv_register(&bdrv_cdda);
++}
++
++block_init(bdrv_cdda_init);
+diff --git a/block/meson.build b/block/meson.build
+index bc419aebf0..572fb5a382 100644
+--- a/block/meson.build
++++ b/block/meson.build
+@@ -9,6 +9,7 @@ block_ss.add(files(
+   'blkverify.c',
+   'block-backend.c',
+   'block-copy.c',
++  'cdda.c',
+   'commit.c',
+   'copy-before-write.c',
+   'copy-on-read.c',
 diff --git a/hw/audio/Kconfig b/hw/audio/Kconfig
 index ed93fa2698..c56b17bb0d 100644
 --- a/hw/audio/Kconfig
@@ -3285,10 +4480,1462 @@ index b55507b836..9cdb34c77f 100644
  config IDE_CF
      bool
      default y if IDE_BUS
+diff --git a/hw/ide/atapi.c b/hw/ide/atapi.c
+index aec20f968d..9d694b61d3 100644
+--- a/hw/ide/atapi.c
++++ b/hw/ide/atapi.c
+@@ -25,9 +25,14 @@
+ 
+ #include "qemu/osdep.h"
+ #include "qemu/cutils.h"
++#include "qemu/aio.h"
++#include "qemu/audio.h"
++#include "qemu/main-loop.h"
++#include "qemu/timer.h"
+ #include "hw/scsi/scsi.h"
+ #include "system/block-backend.h"
+ #include "scsi/constants.h"
++#include "block/cdda.h"
+ #include "ide-internal.h"
+ #include "trace.h"
+ 
+@@ -88,13 +93,38 @@ static void cd_data_to_raw(uint8_t *buf, int64_t lba)
+     memset(buf, 0, 288);
+ }
+ 
++/* Hand the next chunk of a CD read burst to the guest. */
++static void cd_read_complete(IDEState *s)
++{
++    int et = s->elementary_transfer_size;
++    int skip = s->io_buffer_index;
++    uint8_t *buf;
++
++    s->status &= ~BUSY_STAT;
++
++    s->nsector = (s->nsector & ~7) | ATAPI_INT_REASON_IO;
++    s->lcyl = et & 0xff;
++    s->hcyl = (et >> 8) & 0xff;
++    ide_bus_set_irq(s->bus);
++
++    /* a boundary sector shared with the next burst is re-read there */
++    buf = s->io_buffer + skip;
++    s->packet_transfer_size -= et;
++    s->lba += (skip + et) / s->cd_sector_size;
++    s->io_buffer_index = (skip + et) % s->cd_sector_size;
++    s->elementary_transfer_size = 0;
++
++    if (ide_transfer_start_norecurse(s, buf, et, ide_atapi_cmd_reply_end)) {
++        ide_atapi_cmd_reply_end(s);
++    }
++}
++
+ static void cd_read_sector_cb(void *opaque, int ret)
+ {
+     IDEState *s = opaque;
+     int et = s->elementary_transfer_size;
+     int skip = s->io_buffer_index;
+     int nsec = DIV_ROUND_UP(skip + et, s->cd_sector_size);
+-    uint8_t *buf;
+     int i;
+ 
+     trace_cd_read_sector_cb(s->lba, ret);
+@@ -107,7 +137,7 @@ static void cd_read_sector_cb(void *opaque, int ret)
+ 
+     block_acct_done(blk_get_stats(s->blk), &s->acct);
+ 
+-    if (s->cd_sector_size == 2352) {
++    if (s->cd_sector_size == 2352 && !s->cdda_raw) {
+         /* unpack back-to-front so a sector never clobbers an unmoved one */
+         for (i = nsec - 1; i >= 0; i--) {
+             memmove(s->io_buffer + i * 2352 + 16, s->io_buffer + i * 2048,
+@@ -116,23 +146,7 @@ static void cd_read_sector_cb(void *opaque, int ret)
+         }
+     }
+ 
+-    s->status &= ~BUSY_STAT;
+-
+-    s->nsector = (s->nsector & ~7) | ATAPI_INT_REASON_IO;
+-    s->lcyl = et & 0xff;
+-    s->hcyl = (et >> 8) & 0xff;
+-    ide_bus_set_irq(s->bus);
+-
+-    /* a boundary sector shared with the next burst is re-read there */
+-    buf = s->io_buffer + skip;
+-    s->packet_transfer_size -= et;
+-    s->lba += (skip + et) / s->cd_sector_size;
+-    s->io_buffer_index = (skip + et) % s->cd_sector_size;
+-    s->elementary_transfer_size = 0;
+-
+-    if (ide_transfer_start_norecurse(s, buf, et, ide_atapi_cmd_reply_end)) {
+-        ide_atapi_cmd_reply_end(s);
+-    }
++    cd_read_complete(s);
+ }
+ 
+ /*
+@@ -154,6 +168,26 @@ static int cd_read_sector(IDEState *s)
+     /* a burst is bounded by the byte count limit, so it fits io_buffer */
+     assert(nsec * s->cd_sector_size <= s->io_buffer_total_len);
+ 
++    if (s->cdda_raw) {
++        /*
++         * CD-DA images are not readable through the 2048-byte block view;
++         * fetch whole raw sectors straight from the image instead.
++         */
++        int i;
++
++        for (i = 0; i < nsec; i++) {
++            bool audio;
++
++            if (ide_cdda_read_raw(s, s->lba + i,
++                                  s->io_buffer + i * s->cd_sector_size,
++                                  &audio) < 0) {
++                return -EIO;
++            }
++        }
++        cd_read_complete(s);
++        return 0;
++    }
++
+     /*
+      * Read the payload packed at the front of io_buffer; the 2352 raw case is
+      * unpacked into place on completion.
+@@ -338,65 +372,81 @@ static void ide_atapi_cmd_read_dma_cb(void *opaque, int ret)
+     IDEState *s = opaque;
+     int data_offset, n;
+ 
+-    if (ret < 0) {
+-        if (ide_handle_rw_error(s, -ret, ide_dma_cmd_to_retry(s->dma_cmd))) {
+-            if (s->bus->error_status) {
+-                s->bus->dma->aiocb = NULL;
+-                return;
++    for (;;) {
++        if (ret < 0) {
++            if (ide_handle_rw_error(s, -ret, ide_dma_cmd_to_retry(s->dma_cmd))) {
++                if (s->bus->error_status) {
++                    s->bus->dma->aiocb = NULL;
++                    return;
++                }
++                goto eot;
+             }
+-            goto eot;
+         }
+-    }
+ 
+-    if (s->io_buffer_size > 0) {
+-        /*
+-         * For a cdrom read sector command (s->lba != -1),
+-         * adjust the lba for the next s->io_buffer_size chunk
+-         * and dma the current chunk.
+-         * For a command != read (s->lba == -1), just transfer
+-         * the reply data.
+-         */
+-        if (s->lba != -1) {
+-            if (s->cd_sector_size == 2352) {
+-                n = 1;
+-                cd_data_to_raw(s->io_buffer, s->lba);
+-            } else {
+-                n = s->io_buffer_size >> 11;
++        if (s->io_buffer_size > 0) {
++            /*
++             * For a cdrom read sector command (s->lba != -1),
++             * adjust the lba for the next s->io_buffer_size chunk
++             * and dma the current chunk.
++             * For a command != read (s->lba == -1), just transfer
++             * the reply data.
++             */
++            if (s->lba != -1) {
++                if (s->cdda_raw) {
++                    n = 1;
++                } else if (s->cd_sector_size == 2352) {
++                    n = 1;
++                    cd_data_to_raw(s->io_buffer, s->lba);
++                } else {
++                    n = s->io_buffer_size >> 11;
++                }
++                s->lba += n;
+             }
+-            s->lba += n;
++            s->packet_transfer_size -= s->io_buffer_size;
++            if (s->bus->dma->ops->rw_buf(s->bus->dma, 1) == 0)
++                goto eot;
+         }
+-        s->packet_transfer_size -= s->io_buffer_size;
+-        if (s->bus->dma->ops->rw_buf(s->bus->dma, 1) == 0)
++
++        if (s->packet_transfer_size <= 0) {
++            s->status = READY_STAT | SEEK_STAT;
++            s->nsector = (s->nsector & ~7) |
++                         ATAPI_INT_REASON_IO | ATAPI_INT_REASON_CD;
++            ide_bus_set_irq(s->bus);
+             goto eot;
+-    }
++        }
+ 
+-    if (s->packet_transfer_size <= 0) {
+-        s->status = READY_STAT | SEEK_STAT;
+-        s->nsector = (s->nsector & ~7) | ATAPI_INT_REASON_IO | ATAPI_INT_REASON_CD;
+-        ide_bus_set_irq(s->bus);
+-        goto eot;
+-    }
++        s->io_buffer_index = 0;
++        if (s->cdda_raw) {
++            bool audio;
+ 
+-    s->io_buffer_index = 0;
+-    if (s->cd_sector_size == 2352) {
+-        n = 1;
+-        s->io_buffer_size = s->cd_sector_size;
+-        data_offset = 16;
+-    } else {
+-        n = s->packet_transfer_size >> 11;
+-        if (n > (IDE_DMA_BUF_SECTORS / 4))
+-            n = (IDE_DMA_BUF_SECTORS / 4);
+-        s->io_buffer_size = n * 2048;
+-        data_offset = 0;
+-    }
+-    trace_ide_atapi_cmd_read_dma_cb_aio(s, s->lba, n);
+-    qemu_iovec_init_buf(&s->bus->dma->qiov, s->io_buffer + data_offset,
+-                        n * ATAPI_SECTOR_SIZE);
+-
+-    s->bus->dma->aiocb = ide_buffered_readv(s, (int64_t)s->lba << 2,
+-                                            &s->bus->dma->qiov, n * 4,
+-                                            ide_atapi_cmd_read_dma_cb, s);
+-    return;
++            s->io_buffer_size = s->cd_sector_size;
++            if (ide_cdda_read_raw(s, s->lba, s->io_buffer, &audio) < 0) {
++                ret = -EIO;
++                continue;
++            }
++            ret = 0;
++            continue;
++        }
++        if (s->cd_sector_size == 2352) {
++            n = 1;
++            s->io_buffer_size = s->cd_sector_size;
++            data_offset = 16;
++        } else {
++            n = s->packet_transfer_size >> 11;
++            if (n > (IDE_DMA_BUF_SECTORS / 4))
++                n = (IDE_DMA_BUF_SECTORS / 4);
++            s->io_buffer_size = n * 2048;
++            data_offset = 0;
++        }
++        trace_ide_atapi_cmd_read_dma_cb_aio(s, s->lba, n);
++        qemu_iovec_init_buf(&s->bus->dma->qiov, s->io_buffer + data_offset,
++                            n * ATAPI_SECTOR_SIZE);
++
++        s->bus->dma->aiocb = ide_buffered_readv(s, (int64_t)s->lba << 2,
++                                                &s->bus->dma->qiov, n * 4,
++                                                ide_atapi_cmd_read_dma_cb, s);
++        return;
++    }
+ 
+ eot:
+     if (ret < 0) {
+@@ -965,6 +1015,434 @@ static void cmd_prevent_allow_medium_removal(IDEState *s, uint8_t* buf)
+     ide_atapi_cmd_ok(s);
+ }
+ 
++/*
++ * CD-DA (audio CD) support.  The helpers below translate a cdda image's
++ * track table into the TOC / sub-channel / disc information that a real
++ * drive would report, and implement the audio playback commands.
++ */
++
++#define GPCMD_READ_SUBCHANNEL       0x42
++#define GPCMD_PLAY_AUDIO_10         0x45
++#define GPCMD_PLAY_AUDIO_MSF        0x47
++#define GPCMD_PLAY_AUDIO_TRACK_INDEX 0x48
++#define GPCMD_PAUSE_RESUME          0x4b
++#define GPCMD_STOP_PLAY_SCAN        0x4e
++#define GPCMD_PLAY_AUDIO_12         0xa5
++
++static int64_t msf_to_lba(int m, int s, int f)
++{
++    return ((int64_t)m * 60 + s) * 75 + f;
++}
++
++static void toc_put_addr(uint8_t *q, int msf, int64_t lba)
++{
++    if (msf) {
++        *q++ = 0;
++        lba_to_msf(q, lba);
++    } else {
++        stl_be_p(q, lba);
++    }
++}
++
++/*
++ * TOC format 0: the list of tracks, followed by the lead-out.
++ */
++static int cdda_toc_format0(BlockDriverState *bs, uint8_t *buf, int msf,
++                            int start_track)
++{
++    int count = cdda_get_track_count(bs);
++    const CDDATrackInfo *first, *last;
++    uint8_t *q;
++    int i;
++
++    if (count <= 0) {
++        return -1;
++    }
++    first = cdda_get_track(bs, 0);
++    last = cdda_get_track(bs, count - 1);
++    if (!first || !last) {
++        return -1;
++    }
++    if (start_track && start_track != 0xaa &&
++        start_track > last->number) {
++        return -1;
++    }
++
++    buf[2] = first->number;
++    buf[3] = last->number;
++    q = buf + 4;
++
++    if (start_track != 0xaa) {
++        for (i = 0; i < count; i++) {
++            const CDDATrackInfo *t = cdda_get_track(bs, i);
++
++            if (!t || (start_track && t->number < start_track)) {
++                continue;
++            }
++            *q++ = 0;
++            *q++ = t->adr_ctl;
++            *q++ = t->number;
++            *q++ = 0;
++            toc_put_addr(q, msf, t->start_lba);
++            q += 4;
++        }
++    }
++
++    /* lead-out */
++    *q++ = 0;
++    *q++ = last->adr_ctl;
++    *q++ = 0xaa;
++    *q++ = 0;
++    toc_put_addr(q, msf, cdda_total_lba(bs));
++    q += 4;
++
++    stw_be_p(buf, q - buf - 2);
++    return q - buf;
++}
++
++/*
++ * TOC format 1: a single session descriptor.
++ */
++static int cdda_toc_format1(BlockDriverState *bs, uint8_t *buf, int msf)
++{
++    const CDDATrackInfo *first = cdda_get_track(bs, 0);
++    uint8_t *q;
++
++    if (!first) {
++        return -1;
++    }
++    memset(buf, 0, 12);
++    buf[1] = 0x0a;
++    buf[2] = 1;
++    buf[3] = 1;
++
++    q = buf + 4;
++    *q++ = 0;
++    *q++ = first->adr_ctl;
++    *q++ = first->number;
++    *q++ = 0;
++    toc_put_addr(q, msf, first->start_lba);
++
++    return q + 4 - buf;
++}
++
++/*
++ * TOC format 2: full raw TOC, including the A0/A1/A2 descriptors.
++ */
++static int cdda_toc_format2(BlockDriverState *bs, uint8_t *buf, int msf,
++                            int start_track)
++{
++    int count = cdda_get_track_count(bs);
++    const CDDATrackInfo *first, *last;
++    uint8_t disc_type;
++    uint8_t *q;
++    int i;
++
++    if (count <= 0) {
++        return -1;
++    }
++    first = cdda_get_track(bs, 0);
++    last = cdda_get_track(bs, count - 1);
++    if (!first || !last) {
++        return -1;
++    }
++
++    disc_type = first->mode == 2 ? 0x20 : 0x00;
++    buf[2] = 1;
++    buf[3] = 1;
++    q = buf + 4;
++
++    /* A0: first track number and disc type */
++    *q++ = 1;
++    *q++ = first->adr_ctl;
++    *q++ = 0;
++    *q++ = 0xa0;
++    memset(q, 0, 4);
++    q += 4;
++    *q++ = first->number;
++    *q++ = disc_type;
++    *q++ = 0;
++
++    /* A1: last track number */
++    *q++ = 1;
++    *q++ = last->adr_ctl;
++    *q++ = 0;
++    *q++ = 0xa1;
++    memset(q, 0, 4);
++    q += 4;
++    *q++ = last->number;
++    *q++ = 0;
++    *q++ = 0;
++
++    /* A2: lead-out start address */
++    *q++ = 1;
++    *q++ = last->adr_ctl;
++    *q++ = 0;
++    *q++ = 0xa2;
++    memset(q, 0, 4);
++    q += 4;
++    lba_to_msf(q, cdda_total_lba(bs));
++    q += 3;
++
++    if (start_track <= 0xaa) {
++        for (i = 0; i < count; i++) {
++            const CDDATrackInfo *t = cdda_get_track(bs, i);
++
++            if (!t || (start_track && t->number < start_track)) {
++                continue;
++            }
++            *q++ = 1;
++            *q++ = t->adr_ctl;
++            *q++ = 0;
++            *q++ = t->number;
++            memset(q, 0, 4);
++            q += 4;
++            lba_to_msf(q, t->start_lba);
++            q += 3;
++        }
++    }
++
++    stw_be_p(buf, q - buf - 2);
++    return q - buf;
++}
++
++static void cmd_read_subchannel(IDEState *s, uint8_t *buf)
++{
++    BlockDriverState *bs = ide_cdda_node(s);
++    IDECDDAStatus st;
++    uint8_t status;
++    int format = buf[3];
++    int msf = (buf[1] >> 1) & 1;
++    bool subq = buf[2] & 0x40;
++    int max_len = lduw_be_p(buf + 7);
++    int alloc, len;
++    uint8_t *q;
++
++    if (!bs) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_ILLEGAL_OPCODE);
++        return;
++    }
++    if (format > 3) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_INV_FIELD_IN_CMD_PACKET);
++        return;
++    }
++    if (format != 3 && buf[6] != 0) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_INV_FIELD_IN_CMD_PACKET);
++        return;
++    }
++    if (max_len == 0) {
++        ide_atapi_cmd_ok(s);
++        return;
++    }
++
++    ide_cdda_status(s, &st);
++    if (!st.has_audio) {
++        status = 0x15;          /* no audio status */
++    } else if (st.state == 1) {
++        status = 0x11;          /* playing */
++    } else if (st.state == 2) {
++        status = 0x12;          /* paused */
++    } else {
++        status = 0x13;          /* stopped */
++    }
++
++    if (!subq) {
++        alloc = 4;
++    } else if (format == 0) {
++        alloc = 4;              /* ATAPI: Q sub-channel is reserved */
++    } else if (format == 1) {
++        alloc = 16;
++    } else {
++        alloc = 24;
++    }
++    len = MIN(alloc, max_len);
++
++    memset(buf, 0, 34);
++    buf[0] = 0;
++    buf[1] = status;
++    buf[2] = 0;
++    if (len > 4) {
++        buf[3] = (len - 4) & 0xff;
++        buf[4] = format;
++
++        if (format == 1) {
++            int64_t rel = st.lba - st.track_start;
++
++            q = buf + 5;
++            *q++ = st.adr_ctl;
++            *q++ = st.track;
++            *q++ = st.index;
++            if (msf) {
++                *q++ = 0;
++                lba_to_msf(q, st.lba);
++                q += 3;
++                *q++ = 0;
++                /* relative time never includes the 150-frame lead-in */
++                *q++ = (rel / 75) / 60;
++                *q++ = (rel / 75) % 60;
++                *q++ = rel % 75;
++            } else {
++                stl_be_p(q, st.lba);
++                q += 4;
++                stl_be_p(q, rel);
++                q += 4;
++            }
++        } else if (format == 2) {
++            q = buf + 5;
++            *q++ = 0;           /* reserved */
++            *q++ = 0;           /* reserved */
++            *q++ = 0;           /* reserved */
++            *q++ = 0;           /* MCVAL: no media catalog number */
++            memset(q, '0', 13);
++            q += 13;
++            *q++ = 0;
++            *q++ = (st.lba + 150) % 75;
++        }
++    }
++
++    ide_atapi_cmd_reply(s, len, max_len);
++}
++
++static void cdda_play_start(IDEState *s, int64_t start, int64_t end)
++{
++    BlockDriverState *bs = ide_cdda_node(s);
++    const CDDATrackInfo *t;
++    int idx;
++
++    if (!bs) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_ILLEGAL_MODE_FOR_THIS_TRACK);
++        return;
++    }
++    if (end > cdda_total_lba(bs)) {
++        end = cdda_total_lba(bs);
++    }
++    idx = cdda_lookup(bs, start, NULL, NULL);
++    t = idx >= 0 ? cdda_get_track(bs, idx) : NULL;
++    if (!t || !t->audio || end <= start || !ide_cdda_play(s, start, end)) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_ILLEGAL_MODE_FOR_THIS_TRACK);
++        return;
++    }
++    ide_atapi_cmd_ok(s);
++}
++
++static int64_t cdda_current_lba(IDEState *s)
++{
++    IDECDDAStatus st;
++
++    ide_cdda_status(s, &st);
++    return st.lba;
++}
++
++static void cmd_play_audio_10(IDEState *s, uint8_t *buf)
++{
++    BlockDriverState *bs = ide_cdda_node(s);
++    uint32_t lba = ldl_be_p(buf + 2);
++    uint32_t len = lduw_be_p(buf + 7);
++    int64_t start;
++
++    if (!bs) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_ILLEGAL_OPCODE);
++        return;
++    }
++    start = lba == 0xffffffff ? cdda_current_lba(s) : lba;
++    cdda_play_start(s, start, len ? start + len : cdda_total_lba(bs));
++}
++
++static void cmd_play_audio_12(IDEState *s, uint8_t *buf)
++{
++    BlockDriverState *bs = ide_cdda_node(s);
++    uint32_t lba = ldl_be_p(buf + 2);
++    uint32_t len = ldl_be_p(buf + 6);
++    int64_t start;
++
++    if (!bs) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_ILLEGAL_OPCODE);
++        return;
++    }
++    start = lba == 0xffffffff ? cdda_current_lba(s) : lba;
++    cdda_play_start(s, start, len ? start + len : cdda_total_lba(bs));
++}
++
++static void cmd_play_audio_msf(IDEState *s, uint8_t *buf)
++{
++    BlockDriverState *bs = ide_cdda_node(s);
++    uint32_t start_msf = ((uint32_t)buf[3] << 16) | (buf[4] << 8) | buf[5];
++    uint32_t end_msf = ((uint32_t)buf[6] << 16) | (buf[7] << 8) | buf[8];
++    int64_t start, end;
++
++    if (!bs) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_ILLEGAL_OPCODE);
++        return;
++    }
++    if (start_msf == 0xffffff) {
++        start = cdda_current_lba(s);
++    } else {
++        start = msf_to_lba(buf[3], buf[4], buf[5]) - 150;
++    }
++    if (end_msf == 0) {
++        end = cdda_total_lba(bs);
++    } else {
++        end = msf_to_lba(buf[6], buf[7], buf[8]) - 150;
++    }
++    cdda_play_start(s, start, end);
++}
++
++static bool cdda_track_bounds(BlockDriverState *bs, int number,
++                              int64_t *start, int64_t *end)
++{
++    int count = cdda_get_track_count(bs);
++    int i;
++
++    for (i = 0; i < count; i++) {
++        const CDDATrackInfo *t = cdda_get_track(bs, i);
++
++        if (t && t->number == number) {
++            *start = t->start_lba;
++            *end = t->start_lba + t->length;
++            return true;
++        }
++    }
++    return false;
++}
++
++static void cmd_play_audio_track_index(IDEState *s, uint8_t *buf)
++{
++    BlockDriverState *bs = ide_cdda_node(s);
++    int64_t start, end, dummy;
++
++    if (!bs) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_ILLEGAL_OPCODE);
++        return;
++    }
++    if (buf[5] != 1 || buf[8] != 1) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_INV_FIELD_IN_CMD_PACKET);
++        return;
++    }
++    if (!cdda_track_bounds(bs, buf[4], &start, &end)) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_ILLEGAL_MODE_FOR_THIS_TRACK);
++        return;
++    }
++    if (buf[7] == 0xaa) {
++        end = cdda_total_lba(bs);
++    } else if (!cdda_track_bounds(bs, buf[7], &dummy, &end)) {
++        ide_atapi_cmd_error(s, ILLEGAL_REQUEST, ASC_ILLEGAL_MODE_FOR_THIS_TRACK);
++        return;
++    }
++    cdda_play_start(s, start, end);
++}
++
++static void cmd_pause_resume(IDEState *s, uint8_t *buf)
++{
++    ide_cdda_pause(s, buf[8] & 1);
++    ide_atapi_cmd_ok(s);
++}
++
++static void cmd_stop_play_scan(IDEState *s, uint8_t *buf)
++{
++    ide_cdda_stop(s);
++    ide_atapi_cmd_ok(s);
++}
++
+ static void cmd_read(IDEState *s, uint8_t* buf)
+ {
+     unsigned int nb_sectors, lba;
+@@ -993,7 +1471,11 @@ static void cmd_read(IDEState *s, uint8_t* buf)
+ 
+ static void cmd_read_cd(IDEState *s, uint8_t* buf)
+ {
++    BlockDriverState *bs = ide_cdda_node(s);
+     unsigned int nb_sectors, lba, transfer_request;
++    bool cdda_raw = false;
++    int idx;
++    const CDDATrackInfo *track = NULL;
+ 
+     /* Total logical sectors of ATAPI_SECTOR_SIZE(=2048) bytes */
+     uint64_t total_sectors = s->nb_sectors >> 2;
+@@ -1022,19 +1504,32 @@ static void cmd_read_cd(IDEState *s, uint8_t* buf)
+         return;
+     }
+ 
++    if (bs) {
++        idx = cdda_lookup(bs, lba, NULL, NULL);
++        track = idx >= 0 ? cdda_get_track(bs, idx) : NULL;
++    }
++
+     switch (transfer_request) {
+     case 0x10:
+-        /* normal read */
+-        ide_atapi_cmd_read(s, lba, nb_sectors, 2048);
++        /*
++         * On a CD-DA image the user data of an audio track is the raw
++         * 2352-byte sector; there is no 2048-byte payload to read.
++         */
++        if (track && track->audio) {
++            cdda_raw = true;
++        }
++        s->cdda_raw = cdda_raw;
++        ide_atapi_cmd_read(s, lba, nb_sectors, cdda_raw ? 2352 : 2048);
+         break;
+     case 0xf8:
+         /* read all data */
++        s->cdda_raw = bs != NULL;
+         ide_atapi_cmd_read(s, lba, nb_sectors, 2352);
+         break;
+     default:
+         ide_atapi_cmd_error(s, ILLEGAL_REQUEST,
+                             ASC_INV_FIELD_IN_CMD_PACKET);
+-        break;
++        return;
+     }
+ }
+ 
+@@ -1049,6 +1544,8 @@ static void cmd_seek(IDEState *s, uint8_t* buf)
+         return;
+     }
+ 
++    ide_cdda_stop(s);
++    ide_cdda_seek(s, lba);
+     ide_atapi_cmd_ok(s);
+ }
+ 
+@@ -1096,37 +1593,72 @@ static void cmd_mechanism_status(IDEState *s, uint8_t* buf)
+     ide_atapi_cmd_reply(s, 8, max_len);
+ }
+ 
++/*
++ * ATAPI PIO moves whole 16-bit words, so an odd-length reply has to be
++ * rounded up to a word boundary; the trailing byte is padding.
++ */
++static void atapi_cmd_reply_padded(IDEState *s, int len, int max_len)
++{
++    if (len & 1) {
++        if (len < max_len) {
++            len++;
++        } else {
++            len = max_len & ~1;
++        }
++    }
++    ide_atapi_cmd_reply(s, len, max_len);
++}
++
+ static void cmd_read_toc_pma_atip(IDEState *s, uint8_t* buf)
+ {
++    BlockDriverState *bs = ide_cdda_node(s);
+     int format, msf, start_track, len;
+     int max_len;
+     uint64_t total_sectors = s->nb_sectors >> 2;
+ 
+     max_len = lduw_be_p(buf + 7);
+-    format = buf[9] >> 6;
++    format = buf[2] & 0xf;
++    if (format == 0) {
++        format = buf[9] >> 6;
++    }
+     msf = (buf[1] >> 1) & 1;
+     start_track = buf[6];
+ 
+     switch(format) {
+     case 0:
+-        len = cdrom_read_toc(total_sectors, buf, msf, start_track);
++        if (bs) {
++            len = cdda_toc_format0(bs, buf, msf, start_track);
++        } else {
++            len = cdrom_read_toc(total_sectors, buf, msf, start_track);
++        }
+         if (len < 0)
+             goto error_cmd;
+-        ide_atapi_cmd_reply(s, len, max_len);
++        atapi_cmd_reply_padded(s, len, max_len);
+         break;
+     case 1:
+-        /* multi session : only a single session defined */
+-        memset(buf, 0, 12);
+-        buf[1] = 0x0a;
+-        buf[2] = 0x01;
+-        buf[3] = 0x01;
+-        ide_atapi_cmd_reply(s, 12, max_len);
++        if (bs) {
++            len = cdda_toc_format1(bs, buf, msf);
++        } else {
++            /* multi session : only a single session defined */
++            memset(buf, 0, 12);
++            buf[1] = 0x0a;
++            buf[2] = 0x01;
++            buf[3] = 0x01;
++            len = 12;
++        }
++        if (len < 0)
++            goto error_cmd;
++        atapi_cmd_reply_padded(s, len, max_len);
+         break;
+     case 2:
+-        len = cdrom_read_toc_raw(total_sectors, buf, msf, start_track);
++        if (bs) {
++            len = cdda_toc_format2(bs, buf, msf, start_track);
++        } else {
++            len = cdrom_read_toc_raw(total_sectors, buf, msf, start_track);
++        }
+         if (len < 0)
+             goto error_cmd;
+-        ide_atapi_cmd_reply(s, len, max_len);
++        atapi_cmd_reply_padded(s, len, max_len);
+         break;
+     default:
+     error_cmd:
+@@ -1147,6 +1679,7 @@ static void cmd_read_cdvd_capacity(IDEState *s, uint8_t* buf)
+ 
+ static void cmd_read_disc_information(IDEState *s, uint8_t* buf)
+ {
++    BlockDriverState *bs = ide_cdda_node(s);
+     uint8_t type = buf[1] & 7;
+     uint32_t max_len = lduw_be_p(buf + 7);
+ 
+@@ -1160,12 +1693,30 @@ static void cmd_read_disc_information(IDEState *s, uint8_t* buf)
+     memset(buf, 0, 34);
+     buf[1] = 32;
+     buf[2] = 0xe; /* last session complete, disc finalized */
+-    buf[3] = 1;   /* first track on disc */
+-    buf[4] = 1;   /* # of sessions */
+-    buf[5] = 1;   /* first track of last session */
+-    buf[6] = 1;   /* last track of last session */
+     buf[7] = 0x20; /* unrestricted use */
+-    buf[8] = 0x00; /* CD-ROM or DVD-ROM */
++    if (bs) {
++        int count = cdda_get_track_count(bs);
++        const CDDATrackInfo *first = cdda_get_track(bs, 0);
++        const CDDATrackInfo *last =
++            cdda_get_track(bs, count > 0 ? count - 1 : 0);
++
++        if (first && last) {
++            buf[3] = first->number;  /* first track on disc */
++            buf[4] = 1;              /* # of sessions */
++            buf[5] = first->number;  /* first track of last session */
++            buf[6] = last->number;   /* last track of last session */
++            buf[8] = first->mode == 2 ? 0x20 : 0x00;
++            lba_to_msf(buf + 21, cdda_total_lba(bs));
++        } else {
++            buf[3] = buf[5] = buf[6] = 1;
++        }
++    } else {
++        buf[3] = 1;   /* first track on disc */
++        buf[4] = 1;   /* # of sessions */
++        buf[5] = 1;   /* first track of last session */
++        buf[6] = 1;   /* last track of last session */
++        buf[8] = 0x00; /* CD-ROM or DVD-ROM */
++    }
+     /* 9-10-11: most significant byte corresponding bytes 4-5-6 */
+     /* 12-23: not meaningful for CD-ROM or DVD-ROM */
+     /* 24-31: disc bar code */
+@@ -1277,11 +1828,18 @@ static const struct AtapiCmd {
+     [ 0x25 ] = { cmd_read_cdvd_capacity,            CHECK_READY },
+     [ 0x28 ] = { cmd_read, /* (10) */               CHECK_READY },
+     [ 0x2b ] = { cmd_seek,                          CHECK_READY | NONDATA },
++    [ 0x42 ] = { cmd_read_subchannel,               CHECK_READY },
+     [ 0x43 ] = { cmd_read_toc_pma_atip,             CHECK_READY },
++    [ 0x45 ] = { cmd_play_audio_10,                 CHECK_READY | NONDATA },
+     [ 0x46 ] = { cmd_get_configuration,             ALLOW_UA },
++    [ 0x47 ] = { cmd_play_audio_msf,                CHECK_READY | NONDATA },
++    [ 0x48 ] = { cmd_play_audio_track_index,        CHECK_READY | NONDATA },
+     [ 0x4a ] = { cmd_get_event_status_notification, ALLOW_UA },
++    [ 0x4b ] = { cmd_pause_resume,                  NONDATA },
++    [ 0x4e ] = { cmd_stop_play_scan,                NONDATA },
+     [ 0x51 ] = { cmd_read_disc_information,         CHECK_READY },
+     [ 0x5a ] = { cmd_mode_sense, /* (10) */         0 },
++    [ 0xa5 ] = { cmd_play_audio_12,                 CHECK_READY | NONDATA },
+     [ 0xa8 ] = { cmd_read, /* (12) */               CHECK_READY },
+     [ 0xad ] = { cmd_read_dvd_structure,            CHECK_READY },
+     [ 0xbb ] = { cmd_set_speed,                     NONDATA },
+@@ -1296,6 +1854,7 @@ void ide_atapi_cmd(IDEState *s)
+     const struct AtapiCmd *cmd = &atapi_cmd_table[s->io_buffer[0]];
+ 
+     trace_ide_atapi_cmd(s, s->io_buffer[0]);
++    s->cdda_raw = false;
+ 
+     if (trace_event_get_state_backends(TRACE_IDE_ATAPI_CMD_PACKET)) {
+         g_autoptr(GString) str =
+diff --git a/hw/ide/cdda.c b/hw/ide/cdda.c
+new file mode 100644
+index 0000000000..5473241ca8
+--- /dev/null
++++ b/hw/ide/cdda.c
+@@ -0,0 +1,450 @@
++/*
++ * ATAPI CD-DA playback engine
++ *
++ * Real CD audio is played by the drive itself and comes out of the front
++ * panel / analog header, not through the guest sound card.  This file feeds
++ * raw 2352-byte audio sectors from a cdda image to a dedicated host audio
++ * voice, independent of the AC'97 codec.
++ *
++ * This is part of a personal, non-upstreamed QEMU fork.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++
++#include "qemu/osdep.h"
++#include "qapi/error.h"
++#include "qemu/audio.h"
++#include "qemu/error-report.h"
++#include "qemu/host-utils.h"
++#include "qemu/timer.h"
++#include "qemu/thread.h"
++#include "qemu/units.h"
++#include "system/block-backend.h"
++#include "block/cdda.h"
++#include "ide-internal.h"
++
++#define CDDA_BYTES_PER_SECTOR 2352
++#define CDDA_SAMPLE_RATE      44100
++#define CDDA_CHANNELS         2
++#define CDDA_BYTES_PER_SEC    (CDDA_SAMPLE_RATE * CDDA_CHANNELS * 2)
++
++/*
++ * 28 raw sectors (about 0.37 s) give the refill timer plenty of slack without
++ * making a seek flush expensive.  The size is a multiple of the sector size
++ * and of the 4-byte sample frame, so ring wraparound never splits a sample.
++ */
++#define CDDA_RING_SECTORS     28
++#define CDDA_RING_SIZE        (CDDA_RING_SECTORS * CDDA_BYTES_PER_SECTOR)
++#define CDDA_TICK_NS          (10 * 1000 * 1000)
++
++BlockDriverState *ide_cdda_node(IDEState *s)
++{
++    if (!s->blk) {
++        return NULL;
++    }
++    return cdda_find_node(blk_bs(s->blk));
++}
++
++static void ide_cdda_audio_cb(void *opaque, int avail);
++
++static int64_t ide_cdda_range_bytes(IDEState *s)
++{
++    return (s->cdda_end_lba - s->cdda_start_lba) * CDDA_BYTES_PER_SECTOR;
++}
++
++static size_t ide_cdda_ring_contig(IDEState *s)
++{
++    return MIN(s->cdda_ring_size - s->cdda_ring_rpos, s->cdda_ring_len);
++}
++
++/* Called with cdda_lock held; only the main loop appends. */
++static void ide_cdda_ring_append(IDEState *s, const uint8_t *buf, size_t len)
++{
++    size_t first = MIN(len, s->cdda_ring_size - s->cdda_ring_wpos);
++
++    memcpy(s->cdda_ring + s->cdda_ring_wpos, buf, first);
++    if (len > first) {
++        memcpy(s->cdda_ring, buf + first, len - first);
++    }
++    s->cdda_ring_wpos = (s->cdda_ring_wpos + len) % s->cdda_ring_size;
++    s->cdda_ring_len += len;
++}
++
++static bool ide_cdda_open_voice(IDEState *s)
++{
++    struct audsettings as = {
++        .freq = CDDA_SAMPLE_RATE,
++        .nchannels = CDDA_CHANNELS,
++        .fmt = AUDIO_FORMAT_S16,
++        .big_endian = false,
++    };
++    Error *err = NULL;
++
++    if (s->cdda_voice) {
++        return true;
++    }
++    if (!s->cdda_audio_be && !audio_be_check(&s->cdda_audio_be, &err)) {
++        error_free(err);
++        return false;
++    }
++    s->cdda_voice = audio_be_open_out(s->cdda_audio_be, NULL, "cdda", s,
++                                      ide_cdda_audio_cb, &as);
++    if (!s->cdda_voice) {
++        return false;
++    }
++    audio_be_set_active_out(s->cdda_audio_be, s->cdda_voice, false);
++    return true;
++}
++
++/*
++ * Fill the ring with raw sectors.  Audio sectors are passed through, anything
++ * that is not audio (data track or virtual pregap crossed by a play range) is
++ * muted, like a real drive would do.  The file read itself is done without the
++ * lock so that the audio callback never waits for the host disk.
++ */
++static void ide_cdda_fill(IDEState *s)
++{
++    BlockDriverState *bs = ide_cdda_node(s);
++
++    for (;;) {
++        int64_t lba;
++        bool audio = false;
++
++        qemu_mutex_lock(&s->cdda_lock);
++        if (s->cdda_state != 1 || s->cdda_stream_end ||
++            s->cdda_ring_len + CDDA_BYTES_PER_SECTOR > s->cdda_ring_size) {
++            qemu_mutex_unlock(&s->cdda_lock);
++            break;
++        }
++        lba = s->cdda_next_lba;
++        if (lba >= s->cdda_end_lba) {
++            s->cdda_stream_end = true;
++            qemu_mutex_unlock(&s->cdda_lock);
++            break;
++        }
++        qemu_mutex_unlock(&s->cdda_lock);
++
++        memset(s->cdda_scratch, 0, CDDA_BYTES_PER_SECTOR);
++        if (bs && (cdda_read_raw(bs, lba, s->cdda_scratch, &audio) < 0 ||
++                   !audio)) {
++            memset(s->cdda_scratch, 0, CDDA_BYTES_PER_SECTOR);
++        }
++
++        qemu_mutex_lock(&s->cdda_lock);
++        ide_cdda_ring_append(s, s->cdda_scratch, CDDA_BYTES_PER_SECTOR);
++        s->cdda_next_lba = lba + 1;
++        qemu_mutex_unlock(&s->cdda_lock);
++    }
++}
++
++static void ide_cdda_audio_cb(void *opaque, int avail)
++{
++    IDEState *s = opaque;
++
++    qemu_mutex_lock(&s->cdda_lock);
++    if (s->cdda_state != 1) {
++        goto out;
++    }
++    while (avail > 0 && s->cdda_ring_len > 0) {
++        size_t len = MIN((size_t)avail, ide_cdda_ring_contig(s));
++        size_t written;
++
++        written = audio_be_write(s->cdda_audio_be, s->cdda_voice,
++                                 s->cdda_ring + s->cdda_ring_rpos, len);
++        if (!written) {
++            break;
++        }
++        s->cdda_ring_rpos = (s->cdda_ring_rpos + written) % s->cdda_ring_size;
++        s->cdda_ring_len -= written;
++        s->cdda_played += written;
++        avail -= written;
++    }
++    if (s->cdda_played >= ide_cdda_range_bytes(s) && !s->cdda_ring_len) {
++        s->cdda_state = 0;
++    }
++out:
++    qemu_mutex_unlock(&s->cdda_lock);
++}
++
++static void ide_cdda_timer_cb(void *opaque)
++{
++    IDEState *s = opaque;
++    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    int64_t range;
++    bool playing, deactivate = false;
++
++    ide_cdda_fill(s);
++
++    qemu_mutex_lock(&s->cdda_lock);
++    range = ide_cdda_range_bytes(s);
++    if (s->cdda_state == 1) {
++        if (!s->cdda_voice) {
++            int64_t delta = now - s->cdda_last_tick;
++            int64_t bytes;
++
++            if (delta < 0) {
++                delta = 0;
++            }
++            bytes = muldiv64(delta, CDDA_BYTES_PER_SEC,
++                             NANOSECONDS_PER_SECOND);
++            bytes = MIN(bytes, (int64_t)s->cdda_ring_len);
++            s->cdda_ring_rpos = (s->cdda_ring_rpos + bytes) % s->cdda_ring_size;
++            s->cdda_ring_len -= bytes;
++            s->cdda_played += bytes;
++        }
++        s->cdda_last_tick = now;
++        if (s->cdda_played >= range && !s->cdda_ring_len) {
++            s->cdda_played = range;
++            s->cdda_state = 0;
++        }
++    }
++    playing = s->cdda_state == 1;
++    /*
++     * Playback can end inside the audio callback, which must not call back
++     * into the backend.  Deactivate the voice from here instead.
++     */
++    deactivate = !playing && s->cdda_voice;
++    qemu_mutex_unlock(&s->cdda_lock);
++
++    if (deactivate) {
++        audio_be_set_active_out(s->cdda_audio_be, s->cdda_voice, false);
++    }
++    if (playing) {
++        timer_mod(s->cdda_timer, now + CDDA_TICK_NS);
++    }
++}
++
++void ide_cdda_init(IDEState *s)
++{
++    qemu_mutex_init(&s->cdda_lock);
++    s->cdda_ring = g_malloc(CDDA_RING_SIZE);
++    s->cdda_scratch = g_malloc(CDDA_BYTES_PER_SECTOR);
++    s->cdda_ring_size = CDDA_RING_SIZE;
++    s->cdda_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ide_cdda_timer_cb, s);
++    s->cdda_state = 0;
++}
++
++void ide_cdda_reset(IDEState *s)
++{
++    SWVoiceOut *voice;
++    AudioBackend *be;
++
++    if (!s->cdda_timer) {
++        return;
++    }
++
++    timer_del(s->cdda_timer);
++
++    qemu_mutex_lock(&s->cdda_lock);
++    s->cdda_state = 0;
++    s->cdda_ring_rpos = s->cdda_ring_wpos = s->cdda_ring_len = 0;
++    s->cdda_start_lba = 0;
++    s->cdda_end_lba = 0;
++    s->cdda_next_lba = 0;
++    s->cdda_played = 0;
++    s->cdda_last_tick = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    s->cdda_stream_end = false;
++    s->cdda_raw = false;
++    voice = s->cdda_voice;
++    be = s->cdda_audio_be;
++    qemu_mutex_unlock(&s->cdda_lock);
++
++    if (voice) {
++        audio_be_set_active_out(be, voice, false);
++    }
++}
++
++void ide_cdda_stop(IDEState *s)
++{
++    SWVoiceOut *voice;
++    AudioBackend *be;
++
++    if (!s->cdda_timer) {
++        return;
++    }
++
++    qemu_mutex_lock(&s->cdda_lock);
++    s->cdda_state = 0;
++    voice = s->cdda_voice;
++    be = s->cdda_audio_be;
++    qemu_mutex_unlock(&s->cdda_lock);
++
++    if (voice) {
++        audio_be_set_active_out(be, voice, false);
++    }
++}
++
++bool ide_cdda_play(IDEState *s, int64_t start_lba, int64_t end_lba)
++{
++    int64_t now;
++
++    if (!s->cdda_timer || start_lba < 0 || end_lba <= start_lba) {
++        return false;
++    }
++
++    if (s->cdda_voice) {
++        audio_be_set_active_out(s->cdda_audio_be, s->cdda_voice, false);
++    }
++
++    qemu_mutex_lock(&s->cdda_lock);
++    s->cdda_start_lba = start_lba;
++    s->cdda_end_lba = end_lba;
++    s->cdda_next_lba = start_lba;
++    s->cdda_played = 0;
++    s->cdda_ring_rpos = s->cdda_ring_wpos = s->cdda_ring_len = 0;
++    s->cdda_stream_end = false;
++    s->cdda_state = 1;
++    now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    s->cdda_last_tick = now;
++    qemu_mutex_unlock(&s->cdda_lock);
++
++    ide_cdda_open_voice(s);
++    ide_cdda_fill(s);
++
++    if (s->cdda_voice) {
++        audio_be_set_active_out(s->cdda_audio_be, s->cdda_voice, true);
++    }
++    timer_mod(s->cdda_timer, now + CDDA_TICK_NS);
++    return true;
++}
++
++void ide_cdda_pause(IDEState *s, bool resume)
++{
++    SWVoiceOut *voice;
++    AudioBackend *be;
++    int64_t now = 0;
++    bool changed = false;
++
++    if (!s->cdda_timer) {
++        return;
++    }
++
++    qemu_mutex_lock(&s->cdda_lock);
++    if (s->cdda_state == 1 || s->cdda_state == 2) {
++        s->cdda_state = resume ? 1 : 2;
++        now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        s->cdda_last_tick = now;
++        changed = true;
++    }
++    voice = s->cdda_voice;
++    be = s->cdda_audio_be;
++    qemu_mutex_unlock(&s->cdda_lock);
++
++    if (!changed) {
++        return;
++    }
++    if (voice) {
++        audio_be_set_active_out(be, voice, resume);
++    }
++    if (resume) {
++        /* the voice is optional: without one the virtual clock paces playback */
++        timer_mod(s->cdda_timer, now + CDDA_TICK_NS);
++    }
++}
++
++void ide_cdda_seek(IDEState *s, int64_t lba)
++{
++    if (!s->cdda_timer) {
++        return;
++    }
++
++    qemu_mutex_lock(&s->cdda_lock);
++    if (s->cdda_state == 0) {
++        s->cdda_start_lba = lba;
++        s->cdda_end_lba = lba;
++        s->cdda_next_lba = lba;
++        s->cdda_played = 0;
++        s->cdda_ring_rpos = s->cdda_ring_wpos = s->cdda_ring_len = 0;
++        s->cdda_stream_end = true;
++    }
++    qemu_mutex_unlock(&s->cdda_lock);
++}
++
++void ide_cdda_status(IDEState *s, IDECDDAStatus *st)
++{
++    BlockDriverState *bs = ide_cdda_node(s);
++    int64_t lba, total;
++
++    memset(st, 0, sizeof(*st));
++    st->state = 0;
++    st->track = 1;
++    st->index = 1;
++    st->adr_ctl = 0x14;
++
++    if (!s->cdda_timer) {
++        return;
++    }
++
++    qemu_mutex_lock(&s->cdda_lock);
++    st->state = s->cdda_state;
++    lba = s->cdda_start_lba + s->cdda_played / CDDA_BYTES_PER_SECTOR;
++    qemu_mutex_unlock(&s->cdda_lock);
++
++    if (!bs) {
++        st->lba = lba;
++        return;
++    }
++
++    total = cdda_total_lba(bs);
++    st->has_audio = false;
++    for (int i = 0; i < cdda_get_track_count(bs); i++) {
++        const CDDATrackInfo *t = cdda_get_track(bs, i);
++
++        if (t && t->audio) {
++            st->has_audio = true;
++            break;
++        }
++    }
++
++    if (lba >= total && total > 0) {
++        lba = total - 1;
++    }
++    if (lba < 0) {
++        lba = 0;
++    }
++    st->lba = lba;
++
++    {
++        int idx = cdda_lookup(bs, lba, &st->track, &st->index);
++        const CDDATrackInfo *t = idx >= 0 ? cdda_get_track(bs, idx) : NULL;
++
++        if (!t && total > 0) {
++            t = cdda_get_track(bs, cdda_get_track_count(bs) - 1);
++        }
++        if (t) {
++            st->track = t->number;
++            st->audio = t->audio;
++            st->adr_ctl = t->adr_ctl;
++            st->track_start = t->start_lba;
++            if (idx < 0) {
++                st->index = 1;
++            }
++        }
++    }
++}
++
++int ide_cdda_read_raw(IDEState *s, int64_t lba, uint8_t *buf, bool *audio)
++{
++    BlockDriverState *bs = ide_cdda_node(s);
++
++    if (!bs) {
++        return -ENOENT;
++    }
++    return cdda_read_raw(bs, lba, buf, audio);
++}
+diff --git a/hw/ide/core.c b/hw/ide/core.c
+index 06e6bb6067..ce6d560872 100644
+--- a/hw/ide/core.c
++++ b/hw/ide/core.c
+@@ -1210,6 +1210,7 @@ static void ide_cd_change_cb(void *opaque, bool load, Error **errp)
+     IDEState *s = opaque;
+     uint64_t nb_sectors;
+ 
++    ide_cdda_reset(s);
+     s->tray_open = !load;
+     blk_get_geometry(s->blk, &nb_sectors);
+     s->nb_sectors = nb_sectors;
+@@ -1370,6 +1371,10 @@ static void ide_reset(IDEState *s, IDEResetKind kind)
+         s->pio_aiocb = NULL;
+     }
+ 
++    if (s->drive_kind == IDE_CD) {
++        ide_cdda_reset(s);
++    }
++
+     if (kind == IDE_RESET_HARDWARE || s->reset_reverts) {
+         s->reset_reverts = false;
+         s->heads         = s->drive_heads;
+@@ -2636,6 +2641,10 @@ int ide_init_drive(IDEState *s, IDEDevice *dev, IDEDriveKind kind, Error **errp)
+ 
+     s->blk = dev->conf.blk;
+     s->drive_kind = kind;
++    if (kind == IDE_CD) {
++        s->cdda_audio_be = dev->audio_be;
++        ide_cdda_init(s);
++    }
+ 
+     blk_get_geometry(s->blk, &nb_sectors);
+     s->win2k_install_hack = dev->win2k_install_hack;
+diff --git a/hw/ide/ide-dev.c b/hw/ide/ide-dev.c
+index 3e9ca6e340..3ef7de0d3d 100644
+--- a/hw/ide/ide-dev.c
++++ b/hw/ide/ide-dev.c
+@@ -220,6 +220,7 @@ static const TypeInfo ide_hd_info = {
+ 
+ static const Property ide_cd_properties[] = {
+     DEFINE_IDE_DEV_PROPERTIES(),
++    DEFINE_AUDIO_PROPERTIES(IDEDevice, audio_be),
+ };
+ 
+ static void ide_cd_class_init(ObjectClass *klass, const void *data)
+diff --git a/hw/ide/ide-internal.h b/hw/ide/ide-internal.h
+index 094772209d..fca105a318 100644
+--- a/hw/ide/ide-internal.h
++++ b/hw/ide/ide-internal.h
+@@ -296,6 +296,7 @@
+ #define ASC_SAVING_PARAMETERS_NOT_SUPPORTED  0x39
+ #define ASC_DATA_PHASE_ERROR                 0x4b
+ #define ASC_MEDIA_REMOVAL_PREVENTED          0x53
++#define ASC_ILLEGAL_MODE_FOR_THIS_TRACK      0x64
+ 
+ #define CFA_NO_ERROR            0x00
+ #define CFA_MISC_ERROR          0x09
+@@ -412,6 +413,28 @@ void ide_atapi_cmd_error(IDEState *s, int sense_key, int asc);
+ void ide_atapi_dma_restart(IDEState *s);
+ void ide_atapi_io_error(IDEState *s, int ret);
+ 
++/* CD-DA playback support (hw/ide/cdda.c) */
++typedef struct IDECDDAStatus {
++    int state;          /* 0 stopped, 1 playing, 2 paused */
++    int64_t lba;        /* current playback position */
++    int track;          /* sub-channel track number */
++    int index;          /* sub-channel index number */
++    int64_t track_start;/* first LBA of @track */
++    uint8_t adr_ctl;    /* sub-channel ADR/CTL byte of @track */
++    bool audio;         /* current position is on an audio track */
++    bool has_audio;     /* disc contains at least one audio track */
++} IDECDDAStatus;
++
++void ide_cdda_init(IDEState *s);
++void ide_cdda_reset(IDEState *s);
++void ide_cdda_stop(IDEState *s);
++void ide_cdda_pause(IDEState *s, bool resume);
++bool ide_cdda_play(IDEState *s, int64_t start_lba, int64_t end_lba);
++void ide_cdda_seek(IDEState *s, int64_t lba);
++void ide_cdda_status(IDEState *s, IDECDDAStatus *st);
++int ide_cdda_read_raw(IDEState *s, int64_t lba, uint8_t *buf, bool *audio);
++BlockDriverState *ide_cdda_node(IDEState *s);
++
+ void ide_ioport_write(void *opaque, uint32_t addr, uint32_t val);
+ uint32_t ide_ioport_read(void *opaque, uint32_t addr1);
+ uint32_t ide_status_read(void *opaque, uint32_t addr);
 diff --git a/hw/ide/meson.build b/hw/ide/meson.build
-index be82ee8974..93ca63c228 100644
+index be82ee8974..1fb0232c7a 100644
 --- a/hw/ide/meson.build
 +++ b/hw/ide/meson.build
+@@ -5,7 +5,7 @@ system_ss.add(when: 'CONFIG_ALLWINNER_A10', if_true: files('ahci-allwinner.c'))
+ system_ss.add(when: 'CONFIG_IDE_BUS', if_true: files('ide-bus.c'))
+ system_ss.add(when: 'CONFIG_IDE_CF', if_true: files('cf.c'))
+ system_ss.add(when: 'CONFIG_IDE_CMD646', if_true: files('cmd646.c'))
+-system_ss.add(when: 'CONFIG_IDE_CORE', if_true: files('core.c', 'atapi.c'))
++system_ss.add(when: 'CONFIG_IDE_CORE', if_true: files('core.c', 'atapi.c', 'cdda.c'))
+ system_ss.add(when: 'CONFIG_IDE_DEV', if_true: files('ide-dev.c'))
+ system_ss.add(when: 'CONFIG_IDE_ISA', if_true: files('isa.c', 'ioport.c'))
+ system_ss.add(when: 'CONFIG_IDE_MACIO', if_true: files('macio.c'))
 @@ -13,5 +13,6 @@ system_ss.add(when: 'CONFIG_IDE_MMIO', if_true: files('mmio.c'))
  system_ss.add(when: 'CONFIG_IDE_PCI', if_true: files('pci.c'))
  system_ss.add(when: 'CONFIG_IDE_PIIX', if_true: files('piix.c', 'ioport.c'))
@@ -4890,6 +7537,135 @@ index a7b9fe1317..d68c7e15c6 100644
      }
  };
  
+diff --git a/include/block/cdda.h b/include/block/cdda.h
+new file mode 100644
+index 0000000000..3ffbe8a94c
+--- /dev/null
++++ b/include/block/cdda.h
+@@ -0,0 +1,77 @@
++/*
++ * CD-DA (audio CD) disc image helper
++ *
++ * Parses CUE/BIN and Alcohol MDS/MDF images and exposes their track layout
++ * so that the ATAPI layer can implement the CD audio command set.
++ *
++ * This is part of a personal, non-upstreamed QEMU fork.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining a copy
++ * of this software and associated documentation files (the "Software"), to deal
++ * in the Software without restriction, including without limitation the rights
++ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++ * copies of the Software, and to permit persons to whom the Software is
++ * furnished to do so, subject to the following conditions:
++ *
++ * The above copyright notice and this permission notice shall be included in
++ * all copies or substantial portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ * IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ * FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
++ * THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ * LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
++ * THE SOFTWARE.
++ */
++
++#ifndef BLOCK_CDDA_H
++#define BLOCK_CDDA_H
++
++#include "qemu/typedefs.h"
++#include <stdbool.h>
++#include <stdint.h>
++
++/* One track of a CD-DA image, as seen by the guest. */
++typedef struct CDDATrackInfo {
++    int number;         /* track number, 1..99 */
++    bool audio;         /* audio track (no logical 2048-byte payload) */
++    uint8_t adr_ctl;    /* sub-channel ADR/CTL byte (CTL bit 2 = data) */
++    uint8_t mode;       /* 0 = audio, 1 = mode 1, 2 = mode 2 */
++    int sector_size;    /* bytes stored per sector in the data file */
++    int64_t start_lba;  /* guest LBA of INDEX 01 */
++    int64_t pregap;     /* frames of pregap preceding start_lba */
++    int64_t length;     /* frames of track data after start_lba */
++} CDDATrackInfo;
++
++/* Return the cdda node in a backing chain, or NULL if there is none. */
++BlockDriverState *cdda_find_node(BlockDriverState *bs);
++
++/* Non-zero if bs is a cdda node. */
++bool cdda_is_cdda(BlockDriverState *bs);
++
++/* Number of tracks, or -1 if bs is not a cdda node. */
++int cdda_get_track_count(BlockDriverState *bs);
++
++/* Track description, or NULL. */
++const CDDATrackInfo *cdda_get_track(BlockDriverState *bs, int index);
++
++/* Length of the addressable program area in frames. */
++int64_t cdda_total_lba(BlockDriverState *bs);
++
++/*
++ * Map a guest LBA to a track.  Returns the 0-based track index, or -1.
++ * *track_no and *index_no receive the sub-channel track/index values.
++ */
++int cdda_lookup(BlockDriverState *bs, int64_t lba, int *track_no, int *index_no);
++
++/*
++ * Read one raw 2352-byte sector at guest LBA @lba.  Audio is returned as
++ * stored; data tracks are returned in raw form with sync/header (EDC/ECC are
++ * synthesised as zeroes when the image only stores 2048-byte sectors).
++ * *audio is set to whether the sector belongs to an audio track.
++ * Returns 0 on success, a negative errno otherwise.
++ */
++int cdda_read_raw(BlockDriverState *bs, int64_t lba, uint8_t *buf, bool *audio);
++
++#endif /* BLOCK_CDDA_H */
+diff --git a/include/hw/ide/ide-dev.h b/include/hw/ide/ide-dev.h
+index c6fd8d7eb1..aec07c800a 100644
+--- a/include/hw/ide/ide-dev.h
++++ b/include/hw/ide/ide-dev.h
+@@ -23,6 +23,7 @@
+ #include "system/dma.h"
+ #include "hw/core/qdev-properties.h"
+ #include "hw/block/block.h"
++#include "qemu/audio.h"
+ 
+ typedef struct IDEDevice IDEDevice;
+ typedef struct IDEState IDEState;
+@@ -140,6 +141,25 @@ struct IDEState {
+     uint8_t *smart_selftest_data;
+     /* AHCI */
+     int ncq_queues;
++    /* CD-DA playback */
++    AudioBackend *cdda_audio_be;
++    SWVoiceOut *cdda_voice;
++    QEMUTimer *cdda_timer;
++    QemuMutex cdda_lock;
++    uint8_t *cdda_ring;
++    uint8_t *cdda_scratch;
++    size_t cdda_ring_size;
++    size_t cdda_ring_rpos;
++    size_t cdda_ring_wpos;
++    size_t cdda_ring_len;
++    int64_t cdda_start_lba;
++    int64_t cdda_end_lba;
++    int64_t cdda_next_lba;
++    int64_t cdda_played;       /* bytes consumed since playback started */
++    int64_t cdda_last_tick;    /* virtual ns of the last pacing tick */
++    int cdda_state;            /* 0 stopped, 1 playing, 2 paused */
++    bool cdda_raw;             /* pending READ CD transfer wants raw sectors */
++    bool cdda_stream_end;      /* all sectors for the range were fetched */
+ };
+ 
+ struct IDEDeviceClass {
+@@ -165,6 +185,7 @@ struct IDEDevice {
+      */
+     uint16_t rotation_rate;
+     bool win2k_install_hack;
++    AudioBackend *audio_be;
+ };
+ 
+ typedef struct IDEDrive {
 diff --git a/include/hw/intc/i8259.h b/include/hw/intc/i8259.h
 index 42d6f992ac..2f7f0b4ad7 100644
 --- a/include/hw/intc/i8259.h
@@ -5007,6 +7783,724 @@ index 40974bee26..0d0008fc38 100644
      {
          .name = "n270",
          .level = 10,
+diff --git a/tests/qtest/ide-test.c b/tests/qtest/ide-test.c
+index cf109b0799..8a3fce1082 100644
+--- a/tests/qtest/ide-test.c
++++ b/tests/qtest/ide-test.c
+@@ -1882,6 +1882,697 @@ static void test_cdrom_dma_raw(void)
+     cdrom_read_impl(4, CDROM_DMA | CDROM_RAW);
+ }
+ 
++/*
++ * Local-only CD-DA tests: build a two-track CUE/BIN image and drive the
++ * ATAPI commands a real audio CD player would use.
++ */
++#define CDDA_TRACK1_SECTORS 375
++#define CDDA_TRACK2_SECTORS 300
++#define CDDA_TOTAL_SECTORS  (CDDA_TRACK1_SECTORS + CDDA_TRACK2_SECTORS)
++
++static char *cdda_cue_path;
++
++static void cdda_make_image(void)
++{
++    const char *bin = tmp_path[1];
++    const char *base;
++    uint8_t sec[ATAPI_RAW_SIZE];
++    FILE *fh;
++    FILE *cue;
++    int i, j;
++
++    fh = fopen(bin, "wb+");
++    g_assert(fh != NULL);
++    for (i = 0; i < CDDA_TOTAL_SECTORS; i++) {
++        memset(sec, i & 0xff, sizeof(sec));
++        /* a distinct marker at the start of every sector */
++        for (j = 0; j < 4; j++) {
++            sec[j] = (i >> (8 * j)) & 0xff;
++        }
++        g_assert_cmpint(fwrite(sec, sizeof(sec), 1, fh), ==, 1);
++    }
++    fclose(fh);
++
++    base = strrchr(bin, '/');
++    base = base ? base + 1 : bin;
++    {
++        const char *bs = strrchr(base, '\\');
++        if (bs) {
++            base = bs + 1;
++        }
++    }
++
++    cdda_cue_path = g_strdup_printf("%s.cue", bin);
++    cue = fopen(cdda_cue_path, "w");
++    g_assert(cue != NULL);
++    fprintf(cue, "FILE \"%s\" BINARY\n", base);
++    fprintf(cue, "  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n");
++    fprintf(cue, "  TRACK 02 AUDIO\n    INDEX 01 00:05:00\n");
++    fclose(cue);
++}
++
++/*
++ * Mixed-mode image: a MODE1/2048 data track followed by two audio tracks in
++ * the same FILE, so the byte offsets of the audio tracks are not simply
++ * frame * 2352.  Track 1 is 150 data sectors (2 s), tracks 2 and 3 are 150
++ * audio sectors each.
++ */
++#define CDDA_MIXED_SECTORS 150
++
++static void cdda_make_mixed_image(void)
++{
++    const char *bin = tmp_path[1];
++    const char *base;
++    uint8_t data_sec[2048];
++    uint8_t audio_sec[ATAPI_RAW_SIZE];
++    FILE *fh;
++    FILE *cue;
++    int i, j;
++
++    fh = fopen(bin, "wb+");
++    g_assert(fh != NULL);
++    for (i = 0; i < CDDA_MIXED_SECTORS; i++) {
++        memset(data_sec, i & 0xff, sizeof(data_sec));
++        for (j = 0; j < 4; j++) {
++            data_sec[j] = (i >> (8 * j)) & 0xff;
++        }
++        g_assert_cmpint(fwrite(data_sec, sizeof(data_sec), 1, fh), ==, 1);
++    }
++    for (i = 0; i < CDDA_MIXED_SECTORS * 2; i++) {
++        memset(audio_sec, (0xa0 + i) & 0xff, sizeof(audio_sec));
++        for (j = 0; j < 4; j++) {
++            audio_sec[j] = (i >> (8 * j)) & 0xff;
++        }
++        g_assert_cmpint(fwrite(audio_sec, sizeof(audio_sec), 1, fh), ==, 1);
++    }
++    fclose(fh);
++
++    base = strrchr(bin, '/');
++    base = base ? base + 1 : bin;
++    {
++        const char *bs = strrchr(base, '\\');
++        if (bs) {
++            base = bs + 1;
++        }
++    }
++
++    cdda_cue_path = g_strdup_printf("%s.cue", bin);
++    cue = fopen(cdda_cue_path, "w");
++    g_assert(cue != NULL);
++    fprintf(cue, "FILE \"%s\" BINARY\n", base);
++    fprintf(cue, "  TRACK 01 MODE1/2048\n    INDEX 01 00:00:00\n");
++    fprintf(cue, "  TRACK 02 AUDIO\n    INDEX 00 00:02:00\n");
++    fprintf(cue, "    INDEX 01 00:02:00\n");
++    fprintf(cue, "  TRACK 03 AUDIO\n    INDEX 01 00:04:00\n");
++    fclose(cue);
++}
++
++
++/* Send a 12-byte ATAPI command and read back its data phase via PIO. */
++static uint8_t atapi_cmd_status(QTestState *qts, QPCIDevice *dev,
++                                QPCIBar ide_bar, const uint8_t cdb[12],
++                                void *rx, size_t rxlen)
++{
++    uint8_t pkt[12];
++    uint8_t data;
++    size_t got = 0;
++    int i;
++
++    memcpy(pkt, cdb, sizeof(pkt));
++
++    qpci_io_writeb(dev, ide_bar, reg_device, 0);
++    qpci_io_writeb(dev, ide_bar, reg_lba_middle, BYTE_COUNT_LIMIT & 0xff);
++    qpci_io_writeb(dev, ide_bar, reg_lba_high,
++                   (BYTE_COUNT_LIMIT >> 8) & 0xff);
++    qpci_io_writeb(dev, ide_bar, reg_command, CMD_PACKET);
++    nsleep(qts, 400);
++    data = ide_wait_clear(qts, BSY);
++    assert_bit_set(data, DRQ | DRDY);
++    assert_bit_clear(data, ERR | DF | BSY);
++
++    for (i = 0; i < 6; i++) {
++        qpci_io_writew(dev, ide_bar, reg_data,
++                       pkt[2 * i] | (pkt[2 * i + 1] << 8));
++    }
++
++    if (rxlen == 0) {
++        ide_wait_intr(qts, IDE_PRIMARY_IRQ);
++        data = ide_wait_clear(qts, BSY);
++        assert_bit_clear(data, DRQ | BSY);
++        return data;
++    }
++
++    while (got < rxlen) {
++        size_t chunk = MIN((size_t)(BYTE_COUNT_LIMIT & ~1), rxlen - got);
++        size_t j;
++
++        ide_wait_intr(qts, IDE_PRIMARY_IRQ);
++        data = ide_wait_clear(qts, BSY);
++        g_assert_cmphex(data & (DRQ | ERR | DF), ==, DRQ);
++
++        /* The last burst may be an odd number of bytes. */
++        for (j = 0; j < DIV_ROUND_UP(chunk, 2); j++) {
++            uint16_t w = cpu_to_le16(qpci_io_readw(dev, ide_bar, reg_data));
++
++            ((uint8_t *)rx)[got + 2 * j] = w & 0xff;
++            if (2 * j + 1 < chunk) {
++                ((uint8_t *)rx)[got + 2 * j + 1] = w >> 8;
++            }
++        }
++        got += chunk;
++    }
++
++    ide_wait_intr(qts, IDE_PRIMARY_IRQ);
++    data = ide_wait_clear(qts, DRQ);
++    assert_bit_clear(data, DRQ | ERR | DF | BSY);
++    return data;
++}
++
++/* Send a command that must succeed (no data phase). */
++static void atapi_cmd_ok_cdb(QTestState *qts, QPCIDevice *dev,
++                             QPCIBar ide_bar, const uint8_t cdb[12])
++{
++    uint8_t data = atapi_cmd_status(qts, dev, ide_bar, cdb, NULL, 0);
++
++    g_assert_cmphex(data & (ERR | DF), ==, 0);
++}
++
++/* Send a command and return its status (used for expected failures). */
++static uint8_t atapi_cmd_cdb(QTestState *qts, QPCIDevice *dev,
++                             QPCIBar ide_bar, const uint8_t cdb[12])
++{
++    return atapi_cmd_status(qts, dev, ide_bar, cdb, NULL, 0);
++}
++
++static void atapi_cmd(QTestState *qts, QPCIDevice *dev, QPCIBar ide_bar,
++                      const uint8_t cdb[12], void *rx, size_t rxlen)
++{
++    atapi_cmd_status(qts, dev, ide_bar, cdb, rx, rxlen);
++}
++
++/*
++ * Audio image with an in-file pregap (INDEX 00 of track 2 present in the
++ * BIN), which is what most CUE/BIN rips of audio CDs look like.
++ */
++static void cdda_make_pregap_image(void)
++{
++    const char *bin = tmp_path[1];
++    const char *base;
++    uint8_t sec[ATAPI_RAW_SIZE];
++    FILE *fh;
++    FILE *cue;
++    int i, j;
++
++    fh = fopen(bin, "wb+");
++    g_assert(fh != NULL);
++    for (i = 0; i < CDDA_TRACK1_SECTORS + CDDA_TRACK2_SECTORS; i++) {
++        memset(sec, (0xa0 + i) & 0xff, sizeof(sec));
++        for (j = 0; j < 4; j++) {
++            sec[j] = (i >> (8 * j)) & 0xff;
++        }
++        g_assert_cmpint(fwrite(sec, sizeof(sec), 1, fh), ==, 1);
++    }
++    fclose(fh);
++
++    base = strrchr(bin, '/');
++    base = base ? base + 1 : bin;
++    {
++        const char *bs = strrchr(base, '\\');
++        if (bs) {
++            base = bs + 1;
++        }
++    }
++
++    cdda_cue_path = g_strdup_printf("%s.cue", bin);
++    cue = fopen(cdda_cue_path, "w");
++    g_assert(cue != NULL);
++    fprintf(cue, "FILE \"%s\" BINARY\n", base);
++    fprintf(cue, "  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n");
++    fprintf(cue, "  TRACK 02 AUDIO\n    INDEX 00 00:02:00\n");
++    fprintf(cue, "    INDEX 01 00:03:00\n");
++    fprintf(cue, "  TRACK 03 AUDIO\n    INDEX 01 00:04:00\n");
++    fclose(cue);
++}
++
++static QTestState *cdda_test_start_common(QPCIDevice **dev, QPCIBar *bmdma_bar,
++                                          QPCIBar *ide_bar, int kind)
++{
++    QTestState *qts;
++
++    if (kind == 2) {
++        cdda_make_pregap_image();
++    } else if (kind == 1) {
++        cdda_make_mixed_image();
++    } else {
++        cdda_make_image();
++    }
++    qts = ide_test_start(
++        "-audiodev none,id=noaudio "
++        "-drive if=none,file=%s,format=cdda,id=sr0,index=0 "
++        "-device ide-cd,drive=sr0,bus=ide.0", cdda_cue_path);
++    *dev = get_pci_device(qts, bmdma_bar, ide_bar);
++    qtest_irq_intercept_in(qts, "ioapic");
++    return qts;
++}
++
++static QTestState *cdda_test_start(QPCIDevice **dev, QPCIBar *bmdma_bar,
++                                   QPCIBar *ide_bar)
++{
++    return cdda_test_start_common(dev, bmdma_bar, ide_bar, 0);
++}
++
++static void cdda_test_stop(QTestState *qts, QPCIDevice *dev)
++{
++    free_pci_device(dev);
++    ide_test_quit(qts);
++    g_free(cdda_cue_path);
++    cdda_cue_path = NULL;
++}
++
++static void test_cdda_toc(void)
++{
++    QTestState *qts;
++    QPCIDevice *dev;
++    QPCIBar bmdma_bar, ide_bar;
++    uint8_t cdb[12] = { 0x43, 0x02, 0, 0, 0, 0, 0, 0x01, 0x00, 0x00, 0, 0 };
++    uint8_t buf[512];
++
++    qts = cdda_test_start(&dev, &bmdma_bar, &ide_bar);
++
++    /* Format 0, MSF addresses, from the first track */
++    memset(buf, 0, sizeof(buf));
++    atapi_cmd(qts, dev, ide_bar, cdb, buf, 28);
++    g_assert_cmpint(buf[0] << 8 | buf[1], ==, 26);
++    g_assert_cmpint(buf[2], ==, 1);
++    g_assert_cmpint(buf[3], ==, 2);
++    g_assert_cmpint(buf[4], ==, 0);
++    g_assert_cmpint(buf[5], ==, 0x10);      /* audio, ADR=1 */
++    g_assert_cmpint(buf[6], ==, 1);
++    g_assert_cmpint(buf[7], ==, 0);
++    g_assert_cmpint(buf[8], ==, 0);
++    g_assert_cmpint(buf[9], ==, 0);         /* M */
++    g_assert_cmpint(buf[10], ==, 2);        /* S: 00:02:00 */
++    g_assert_cmpint(buf[11], ==, 0);        /* F */
++    g_assert_cmpint(buf[12], ==, 0);
++    g_assert_cmpint(buf[13], ==, 0x10);
++    g_assert_cmpint(buf[14], ==, 2);
++    g_assert_cmpint(buf[17], ==, 0);
++    g_assert_cmpint(buf[18], ==, 7);        /* 00:07:00 */
++    g_assert_cmpint(buf[19], ==, 0);
++    g_assert_cmpint(buf[20], ==, 0);
++    g_assert_cmpint(buf[21], ==, 0x10);
++    g_assert_cmpint(buf[22], ==, 0xaa);
++    g_assert_cmpint(buf[25], ==, 0);
++    g_assert_cmpint(buf[26], ==, 11);       /* lead-out 00:11:00 */
++    g_assert_cmpint(buf[27], ==, 0);
++
++    /* Format 1, single session descriptor */
++    cdb[9] = 0x40;
++    memset(buf, 0, sizeof(buf));
++    atapi_cmd(qts, dev, ide_bar, cdb, buf, 12);
++    g_assert_cmpint(buf[1], ==, 0x0a);
++    g_assert_cmpint(buf[2], ==, 1);
++    g_assert_cmpint(buf[3], ==, 1);
++    g_assert_cmpint(buf[5], ==, 0x10);
++    g_assert_cmpint(buf[6], ==, 1);
++    g_assert_cmpint(buf[9], ==, 0);
++    g_assert_cmpint(buf[10], ==, 2);
++
++    /* Format 2, raw TOC with A0/A1/A2 */
++    cdb[9] = 0x80;
++    memset(buf, 0, sizeof(buf));
++    atapi_cmd(qts, dev, ide_bar, cdb, buf, 59);
++    g_assert_cmpint(buf[0] << 8 | buf[1], ==, 57);
++    g_assert_cmpint(buf[4], ==, 1);         /* A0 session */
++    g_assert_cmpint(buf[7], ==, 0xa0);
++    g_assert_cmpint(buf[12], ==, 1);        /* first track number */
++    g_assert_cmpint(buf[13], ==, 0x00);     /* disc type: CD-DA */
++    g_assert_cmpint(buf[15], ==, 1);        /* A1 session */
++    g_assert_cmpint(buf[18], ==, 0xa1);
++    g_assert_cmpint(buf[23], ==, 2);        /* last track number */
++    g_assert_cmpint(buf[26], ==, 1);        /* A2 session */
++    g_assert_cmpint(buf[29], ==, 0xa2);
++    g_assert_cmpint(buf[34], ==, 0);        /* lead-out 00:11:00 */
++    g_assert_cmpint(buf[35], ==, 11);
++    g_assert_cmpint(buf[36], ==, 0);
++    g_assert_cmpint(buf[37], ==, 1);        /* track 1 */
++    g_assert_cmpint(buf[40], ==, 1);
++    g_assert_cmpint(buf[45], ==, 0);        /* 00:02:00 */
++    g_assert_cmpint(buf[46], ==, 2);
++    g_assert_cmpint(buf[47], ==, 0);
++    g_assert_cmpint(buf[48], ==, 1);        /* track 2 */
++    g_assert_cmpint(buf[51], ==, 2);
++    g_assert_cmpint(buf[56], ==, 0);        /* 00:07:00 */
++    g_assert_cmpint(buf[57], ==, 7);
++    g_assert_cmpint(buf[58], ==, 0);
++
++    cdda_test_stop(qts, dev);
++}
++
++static void test_cdda_disc_information(void)
++{
++    QTestState *qts;
++    QPCIDevice *dev;
++    QPCIBar bmdma_bar, ide_bar;
++    uint8_t cdb[12] = { 0x51, 0, 0, 0, 0, 0, 0, 0x00, 0x22, 0, 0, 0 };
++    uint8_t buf[34];
++
++    qts = cdda_test_start(&dev, &bmdma_bar, &ide_bar);
++    memset(buf, 0, sizeof(buf));
++    atapi_cmd(qts, dev, ide_bar, cdb, buf, sizeof(buf));
++
++    g_assert_cmpint(buf[1], ==, 0x20);
++    g_assert_cmpint(buf[2], ==, 0x0e);
++    g_assert_cmpint(buf[3], ==, 1);
++    g_assert_cmpint(buf[4], ==, 1);
++    g_assert_cmpint(buf[5], ==, 1);
++    g_assert_cmpint(buf[6], ==, 2);
++    g_assert_cmpint(buf[7], ==, 0x20);
++    g_assert_cmpint(buf[8], ==, 0x00);
++    g_assert_cmpint(buf[21], ==, 0);
++    g_assert_cmpint(buf[22], ==, 11);
++    g_assert_cmpint(buf[23], ==, 0);
++
++    cdda_test_stop(qts, dev);
++}
++
++static uint8_t cdda_subchannel(QTestState *qts, QPCIDevice *dev,
++                               QPCIBar ide_bar, int format, int msf, bool subq,
++                               uint8_t *buf, int rxlen)
++{
++    uint8_t cdb[12] = { 0x42, 0, 0, 0, 0, 0, 0, 0x00, 0x18, 0, 0, 0 };
++
++    cdb[1] = msf ? 0x02 : 0;
++    if (subq) {
++        cdb[2] = 0x40;
++        cdb[3] = format;
++    }
++    memset(buf, 0, 24);
++    atapi_cmd(qts, dev, ide_bar, cdb, buf, rxlen);
++    return buf[1];
++}
++
++static void test_cdda_subchannel(void)
++{
++    QTestState *qts;
++    QPCIDevice *dev;
++    QPCIBar bmdma_bar, ide_bar;
++    uint8_t buf[24];
++
++    qts = cdda_test_start(&dev, &bmdma_bar, &ide_bar);
++
++    /* No SUBQ: just the four header bytes. */
++    g_assert_cmpint(cdda_subchannel(qts, dev, ide_bar, 1, 1, false, buf, 4),
++                    ==, 0x13);
++    g_assert_cmpint(buf[3], ==, 0);         /* not a subchannel reply */
++
++    /* Stopped, format 1, MSF. */
++    g_assert_cmpint(cdda_subchannel(qts, dev, ide_bar, 1, 1, true, buf, 16),
++                    ==, 0x13);
++    g_assert_cmpint(buf[3], ==, 12);
++    g_assert_cmpint(buf[4], ==, 1);
++    g_assert_cmpint(buf[5], ==, 0x10);
++    g_assert_cmpint(buf[6], ==, 1);
++    g_assert_cmpint(buf[7], ==, 1);
++    g_assert_cmpint(buf[8], ==, 0);
++    g_assert_cmpint(buf[9], ==, 0);
++    g_assert_cmpint(buf[10], ==, 2);        /* absolute 00:02:00 */
++    g_assert_cmpint(buf[11], ==, 0);
++    g_assert_cmpint(buf[12], ==, 0);
++    g_assert_cmpint(buf[13], ==, 0);        /* relative 00:00:00 */
++    g_assert_cmpint(buf[14], ==, 0);
++    g_assert_cmpint(buf[15], ==, 0);
++
++    /* Format 2: MCN/ISRC area (all zeroes) plus absolute frame. */
++    g_assert_cmpint(cdda_subchannel(qts, dev, ide_bar, 2, 1, true, buf, 24),
++                    ==, 0x13);
++    g_assert_cmpint(buf[3], ==, 20);
++    g_assert_cmpint(buf[4], ==, 2);
++    g_assert_cmpint(buf[8], ==, 0);
++    g_assert_cmpint(buf[23], ==, 0);
++
++    cdda_test_stop(qts, dev);
++}
++
++static void test_cdda_playback(void)
++{
++    QTestState *qts;
++    QPCIDevice *dev;
++    QPCIBar bmdma_bar, ide_bar;
++    uint8_t buf[24];
++    uint8_t play[12] = { 0xa5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
++    uint8_t pause_resume[12] = { 0x4b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
++    uint8_t stop[12] = { 0x4e, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
++
++    qts = cdda_test_start(&dev, &bmdma_bar, &ide_bar);
++
++    /* Play the whole disc from LBA 0. */
++    atapi_cmd_ok_cdb(qts, dev, ide_bar, play);
++    g_assert_cmpint(cdda_subchannel(qts, dev, ide_bar, 1, 0, true, buf, 16), ==,
++                    0x11);
++    g_assert_cmpint(buf[6], ==, 1);
++    g_assert_cmpint(buf[7], ==, 1);
++
++    /* Pause, then resume. */
++    atapi_cmd_ok_cdb(qts, dev, ide_bar, pause_resume);
++    g_assert_cmpint(cdda_subchannel(qts, dev, ide_bar, 1, 0, true, buf, 16), ==,
++                    0x12);
++    pause_resume[8] = 1;
++    atapi_cmd_ok_cdb(qts, dev, ide_bar, pause_resume);
++    g_assert_cmpint(cdda_subchannel(qts, dev, ide_bar, 1, 0, true, buf, 16), ==,
++                    0x11);
++
++    /* Stop. */
++    atapi_cmd_ok_cdb(qts, dev, ide_bar, stop);
++    g_assert_cmpint(cdda_subchannel(qts, dev, ide_bar, 1, 0, true, buf, 16), ==,
++                    0x13);
++
++    /* Playing from a position that is not an audio track must fail. */
++    memset(play, 0, sizeof(play));
++    play[0] = 0xa5;
++    stl_be_p(play + 2, CDDA_TOTAL_SECTORS + 10);
++    g_assert_cmphex(atapi_cmd_cdb(qts, dev, ide_bar, play) & ERR, ==, ERR);
++    g_assert_cmpint(cdda_subchannel(qts, dev, ide_bar, 1, 0, true, buf, 16), ==,
++                    0x13);
++
++    cdda_test_stop(qts, dev);
++}
++
++static void test_cdda_read_cd(void)
++{
++    QTestState *qts;
++    QPCIDevice *dev;
++    QPCIBar bmdma_bar, ide_bar;
++    uint8_t cdb[12] = { 0xbe, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x10, 0, 0 };
++    uint8_t buf[ATAPI_RAW_SIZE];
++    int sector;
++
++    qts = cdda_test_start(&dev, &bmdma_bar, &ide_bar);
++
++    /* First sector of track 1. */
++    atapi_cmd(qts, dev, ide_bar, cdb, buf, sizeof(buf));
++    g_assert_cmpint(buf[0], ==, 0);
++    g_assert_cmpint(buf[1], ==, 0);
++    g_assert_cmpint(buf[2], ==, 0);
++    g_assert_cmpint(buf[3], ==, 0);
++    g_assert_cmpint(buf[10], ==, 0x00);
++    g_assert_cmpint(buf[2351], ==, 0x00);
++
++    /* A sector in the middle of track 2. */
++    sector = CDDA_TRACK1_SECTORS + 100;
++    stl_be_p(cdb + 2, sector);
++    memset(buf, 0, sizeof(buf));
++    atapi_cmd(qts, dev, ide_bar, cdb, buf, sizeof(buf));
++    g_assert_cmpint(buf[0], ==, (sector >> 0) & 0xff);
++    g_assert_cmpint(buf[1], ==, (sector >> 8) & 0xff);
++    g_assert_cmpint(buf[2], ==, (sector >> 16) & 0xff);
++    g_assert_cmpint(buf[3], ==, 0);
++    g_assert_cmpint(buf[100], ==, sector & 0xff);
++
++    /* Raw 2352-byte read (sync + header + data + EDC/ECC). */
++    cdb[9] = 0xf8;
++    stl_be_p(cdb + 2, CDDA_TRACK1_SECTORS);
++    memset(buf, 0, sizeof(buf));
++    atapi_cmd(qts, dev, ide_bar, cdb, buf, sizeof(buf));
++    g_assert_cmpint(buf[0], ==, (CDDA_TRACK1_SECTORS >> 0) & 0xff);
++    g_assert_cmpint(buf[1], ==, (CDDA_TRACK1_SECTORS >> 8) & 0xff);
++    g_assert_cmpint(buf[3], ==, 0x00);
++
++    cdda_test_stop(qts, dev);
++}
++
++static void test_cdda_read_cd_dma(void)
++{
++    QTestState *qts;
++    QPCIDevice *dev;
++    QPCIBar bmdma_bar, ide_bar;
++    uintptr_t guest_buf;
++    PrdtEntry prdt[1];
++    uint8_t buf[ATAPI_RAW_SIZE];
++    int sector = CDDA_TRACK1_SECTORS + 42;
++
++    qts = cdda_test_start(&dev, &bmdma_bar, &ide_bar);
++    guest_buf = guest_alloc(&guest_malloc, sizeof(buf));
++    prdt[0].addr = cpu_to_le32(guest_buf);
++    prdt[0].size = cpu_to_le32(sizeof(buf) | PRDT_EOT);
++
++    send_dma_request_dev(qts, dev, bmdma_bar, ide_bar, CMD_PACKET, sector, 1,
++                         prdt, ARRAY_SIZE(prdt), send_scsi_cdb_read_cd);
++    qtest_memread(qts, guest_buf, buf, sizeof(buf));
++
++    g_assert_cmpint(buf[0], ==, (sector >> 0) & 0xff);
++    g_assert_cmpint(buf[1], ==, (sector >> 8) & 0xff);
++    g_assert_cmpint(buf[2], ==, (sector >> 16) & 0xff);
++    g_assert_cmpint(buf[3], ==, 0);
++    g_assert_cmpint(buf[4], ==, sector & 0xff);
++
++    cdda_test_stop(qts, dev);
++}
++
++/*
++ * Mixed-mode CUE: a MODE1/2048 data track and two audio tracks sharing one
++ * BIN file.  Checks that byte offsets account for each track's sector size.
++ */
++static void test_cdda_mixed(void)
++{
++    QTestState *qts;
++    QPCIDevice *dev;
++    QPCIBar bmdma_bar, ide_bar;
++    uint8_t toc[12] = { 0x43, 0x02, 0, 0, 0, 0, 0, 0x01, 0, 0, 0, 0 };
++    uint8_t cdb[12];
++    uint8_t buf[ATAPI_RAW_SIZE];
++
++    qts = cdda_test_start_common(&dev, &bmdma_bar, &ide_bar, 1);
++
++    /* TOC: data track first, then two audio tracks. */
++    memset(buf, 0, sizeof(buf));
++    atapi_cmd(qts, dev, ide_bar, toc, buf, 36);
++    g_assert_cmpint(buf[0] << 8 | buf[1], ==, 34);
++    g_assert_cmpint(buf[2], ==, 1);
++    g_assert_cmpint(buf[3], ==, 3);
++    g_assert_cmpint(buf[5], ==, 0x14);      /* track 1: data */
++    g_assert_cmpint(buf[6], ==, 1);
++    g_assert_cmpint(buf[10], ==, 2);        /* 00:02:00 */
++    g_assert_cmpint(buf[13], ==, 0x10);     /* track 2: audio */
++    g_assert_cmpint(buf[14], ==, 2);
++    g_assert_cmpint(buf[18], ==, 4);        /* 00:04:00 */
++    g_assert_cmpint(buf[21], ==, 0x10);     /* track 3: audio */
++    g_assert_cmpint(buf[22], ==, 3);
++    g_assert_cmpint(buf[26], ==, 6);        /* 00:06:00 */
++    g_assert_cmpint(buf[34], ==, 8);        /* lead-out 00:08:00 */
++
++    /* READ CD with user data on the data track returns 2048 bytes. */
++    memset(cdb, 0, sizeof(cdb));
++    cdb[0] = 0xbe;
++    cdb[5] = 1;
++    cdb[8] = 1;
++    cdb[9] = 0x10;
++    memset(buf, 0, sizeof(buf));
++    atapi_cmd(qts, dev, ide_bar, cdb, buf, 2048);
++    g_assert_cmpint(buf[0], ==, 1);
++    g_assert_cmpint(buf[4], ==, 1);
++
++    /* Raw read of the data track synthesises the 2352-byte header. */
++    stl_be_p(cdb + 2, 1);
++    cdb[9] = 0xf8;
++    memset(buf, 0, sizeof(buf));
++    atapi_cmd(qts, dev, ide_bar, cdb, buf, 2352);
++    g_assert_cmpint(buf[0], ==, 0);
++    g_assert_cmpint(buf[1], ==, 0xff);
++    g_assert_cmpint(buf[15], ==, 1);        /* mode 1 */
++    g_assert_cmpint(buf[12], ==, 0);        /* absolute 00:02:01 */
++    g_assert_cmpint(buf[13], ==, 2);
++    g_assert_cmpint(buf[14], ==, 1);
++    g_assert_cmpint(buf[16], ==, 1);        /* payload starts here */
++    g_assert_cmpint(buf[100], ==, 1);
++
++    /* Audio track 2 starts at its own file offset, not frame * 2352. */
++    cdb[9] = 0x10;
++    stl_be_p(cdb + 2, CDDA_MIXED_SECTORS);
++    memset(buf, 0, sizeof(buf));
++    atapi_cmd(qts, dev, ide_bar, cdb, buf, 2352);
++    g_assert_cmpint(buf[0], ==, 0);
++    g_assert_cmpint(buf[4], ==, 0xa0);
++
++    stl_be_p(cdb + 2, CDDA_MIXED_SECTORS + 1);
++    memset(buf, 0, sizeof(buf));
++    atapi_cmd(qts, dev, ide_bar, cdb, buf, 2352);
++    g_assert_cmpint(buf[0], ==, 1);
++    g_assert_cmpint(buf[4], ==, 0xa1);
++
++    /* Audio track 3 starts at LBA 300. */
++    stl_be_p(cdb + 2, CDDA_MIXED_SECTORS * 2);
++    memset(buf, 0, sizeof(buf));
++    atapi_cmd(qts, dev, ide_bar, cdb, buf, 2352);
++    g_assert_cmpint(buf[0], ==, 0x96);
++    g_assert_cmpint(buf[4], ==, 0x36);
++
++    /* The plain 2048-byte read path still reaches the data track. */
++    memset(cdb, 0, sizeof(cdb));
++    cdb[0] = 0x28;
++    cdb[5] = 1;                 /* LBA 1 */
++    cdb[8] = 1;
++    memset(buf, 0, sizeof(buf));
++    atapi_cmd(qts, dev, ide_bar, cdb, buf, 2048);
++    g_assert_cmpint(buf[0], ==, 1);
++    g_assert_cmpint(buf[4], ==, 1);
++
++    cdda_test_stop(qts, dev);
++}
++
++/* CUE/BIN with an in-file pregap before track 2. */
++static void test_cdda_pregap(void)
++{
++    QTestState *qts;
++    QPCIDevice *dev;
++    QPCIBar bmdma_bar, ide_bar;
++    uint8_t toc[12] = { 0x43, 0x02, 0, 0, 0, 0, 0, 0x01, 0, 0, 0, 0 };
++    uint8_t cdb[12] = { 0xbe, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x10, 0, 0 };
++    uint8_t buf[ATAPI_RAW_SIZE];
++
++    qts = cdda_test_start_common(&dev, &bmdma_bar, &ide_bar, 2);
++
++    memset(buf, 0, sizeof(buf));
++    atapi_cmd(qts, dev, ide_bar, toc, buf, 36);
++    g_assert_cmpint(buf[0] << 8 | buf[1], ==, 34);
++    g_assert_cmpint(buf[2], ==, 1);
++    g_assert_cmpint(buf[3], ==, 3);
++    g_assert_cmpint(buf[10], ==, 2);        /* track 1 at 00:02:00 */
++    g_assert_cmpint(buf[18], ==, 5);        /* track 2 at 00:05:00 */
++    g_assert_cmpint(buf[26], ==, 6);        /* track 3 at 00:06:00 */
++    g_assert_cmpint(buf[34], ==, 11);       /* lead-out 00:11:00 */
++
++    /* First sector after track 1 is the pregap, still addressable. */
++    stl_be_p(cdb + 2, CDDA_TRACK1_SECTORS);
++    memset(buf, 0, sizeof(buf));
++    atapi_cmd(qts, dev, ide_bar, cdb, buf, 2352);
++    g_assert_cmpint(buf[0], ==, CDDA_TRACK1_SECTORS & 0xff);
++    g_assert_cmpint(buf[4], ==, (0xa0 + CDDA_TRACK1_SECTORS) & 0xff);
++
++    /* Last pregap sector. */
++    stl_be_p(cdb + 2, 224);
++    memset(buf, 0, sizeof(buf));
++    atapi_cmd(qts, dev, ide_bar, cdb, buf, 2352);
++    g_assert_cmpint(buf[0], ==, 224);
++    g_assert_cmpint(buf[4], ==, (0xa0 + 224) & 0xff);
++
++    /* First sector of track 2's data (INDEX 01). */
++    stl_be_p(cdb + 2, 225);
++    memset(buf, 0, sizeof(buf));
++    atapi_cmd(qts, dev, ide_bar, cdb, buf, 2352);
++    g_assert_cmpint(buf[0], ==, 225);
++    g_assert_cmpint(buf[4], ==, (0xa0 + 225) & 0xff);
++
++    /* Track 3 starts at LBA 300. */
++    stl_be_p(cdb + 2, 300);
++    memset(buf, 0, sizeof(buf));
++    atapi_cmd(qts, dev, ide_bar, cdb, buf, 2352);
++    g_assert_cmpint(buf[0], ==, 300 & 0xff);
++    g_assert_cmpint(buf[4], ==, (0xa0 + 300) & 0xff);
++
++    cdda_test_stop(qts, dev);
++}
++
+ int main(int argc, char **argv)
+ {
+     const char *base;
+@@ -1958,6 +2649,15 @@ int main(int argc, char **argv)
+     qtest_add_func("/ide/cdrom/pio_raw", test_cdrom_pio_raw);
+     qtest_add_func("/ide/cdrom/dma_raw", test_cdrom_dma_raw);
+ 
++    qtest_add_func("/ide/cdda/toc", test_cdda_toc);
++    qtest_add_func("/ide/cdda/disc_information", test_cdda_disc_information);
++    qtest_add_func("/ide/cdda/subchannel", test_cdda_subchannel);
++    qtest_add_func("/ide/cdda/playback", test_cdda_playback);
++    qtest_add_func("/ide/cdda/read_cd", test_cdda_read_cd);
++    qtest_add_func("/ide/cdda/read_cd_dma", test_cdda_read_cd_dma);
++    qtest_add_func("/ide/cdda/mixed", test_cdda_mixed);
++    qtest_add_func("/ide/cdda/pregap", test_cdda_pregap);
++
+     ret = g_test_run();
+ 
+     /* Cleanup */
 diff --git a/ui/console.c b/ui/console.c
 index c995abc5d1..46f5a6e800 100644
 --- a/ui/console.c
