@@ -1,3 +1,49 @@
+MoeRain C-KT600L × QEMU `kt600` v0.4.6
+========================================
+
+Fixes guest clock drift at 1 kHz that made MIDI playback run slow in
+Windows 9x/Me.
+
+修复 / 更新（v0.4.6）
+----------------------
+
+- **修复 1 kHz 定时器丢 tick 导致的客户机时钟变慢**，典型症状是
+  Windows Me 里通过 MPU-401 播放 MIDI 时速度只有正常的一半左右，
+  而音高正常。
+  - 原因：Windows 9x/Me 打开 MIDI 后会驱动 VTD 定时器把 PIT 通道 0
+    从 200 Hz 切到 1 kHz。QEMU 的 PIT 确实每秒产生约 1000 个 IRQ0
+    上升沿，但宿主调度延迟会让多个脉冲在同一虚拟时刻成对到达；
+    8259 的边沿触发只能保留一个尚未确认的边沿，重复边沿被丢弃，
+    客户机每秒只确认约 720–850 次，于是 QPC / timeGetTime /
+    GetTickCount 只有实时的 0.72–0.85 倍，按客户机时钟排程的 MIDI
+    事件就整体变慢。
+  - 修复：主 8259 在 IRQ0 边沿尚未被确认时，把新到的边沿记入待补
+    计数；每次收到 EOI 后补发一个，直到把所有丢失的 tick 都还给
+    客户机。仅作用于主片 IRQ0，不影响其它中断。
+  - 验证：Windows Me 客户机内 1 kHz 阶段的 QPC 与宿主 TSC 比值由
+    0.71–0.83 恢复到 1.000（TCG 与 WHPX 均已验证）；50 音符/10 ms、
+    128 音符突发、稀疏音符等负载下均保持 1.000。
+- `qemu-kt600.patch` 更新：新增 `hw/intc/i8259_common.c`、
+  `include/hw/isa/i8259_internal.h` 的改动；其余文件与 v0.4.5 相同。
+- `kt600-runtime-win64.zip` 已更新（新的 QEMU 可执行文件与 README）。
+- `OVMF-IA32.fd`、`edk2-kt600-ia32.patch`、`qemu-voodoo3.patch`、
+  `seaawardbios-kt600.patch`、`bios.bin` 与 v0.4.5 相同。
+
+Assets
+------
+- `qemu-kt600.patch` - apply to QEMU **v11.2.0-rc3** (`f210851c08`).
+- `qemu-voodoo3.patch` - optional 3dfx Voodoo3/Banshee PCI device
+  (ported from 86Box, GPL-2.0-or-later). Adds `voodoo3` and `voodoo3-vga`.
+- `seaawardbios-kt600.patch` - apply to
+  [SeaAwardBIOS](https://github.com/EastCation/SeaAwardBIOS).
+- `edk2-kt600-ia32.patch` - apply to
+  [EastCation/moerain-ovmf](https://github.com/EastCation/moerain-ovmf)
+  (`moerain`, `55b2bd600e`) to build the 32-bit UEFI firmware.
+- `bios.bin` - prebuilt SeaAwardBIOS firmware (262144 bytes).
+- `OVMF-IA32.fd` - prebuilt 32-bit UEFI firmware (4 MB, with Voodoo3 GOP).
+- `kt600-runtime-win64.zip` - portable Windows runtime (~ 81 MB).
+- `SHA256SUMS.txt` - hashes of the assets above.
+
 MoeRain C-KT600L — QEMU `kt600` v0.4.5
 ========================================
 

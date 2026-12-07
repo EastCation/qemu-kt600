@@ -295,6 +295,9 @@ qemu-system-x86_64 -M kt600 -bios bios.bin -m 512 \
 - 仅实现 MIDI 输出（host → 音源），没有 MIDI IN，也没有完整的智能模式
   命令集。Windows 2000/XP 需安装“MPU-401 Compatible MIDI Device”
   （I/O `0x330`、IRQ 5）；Linux 用 `snd-mpu401`。
+- **客户机计时（v0.4.6 修复）**：Windows 9x/Me 打开 MIDI 后会把定时器
+  切到 1 kHz；本机型会把每个 PIT 中断完整送达客户机，MIDI 播放速度与
+  真实时间一致（此前可能只有约一半速度，音高正常）。
 
 ### 拨号调制解调器（`hayes-modem`）
 

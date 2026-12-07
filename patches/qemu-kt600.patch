@@ -28,10 +28,10 @@ index 3312bcec10..779a86a96f 100644
  system_ss.add(when: 'CONFIG_VT82C686', if_true: files('via-ac97.c'))
 diff --git a/hw/audio/midiout.c b/hw/audio/midiout.c
 new file mode 100644
-index 0000000000..41d54fc137
+index 0000000000..29838c5176
 --- /dev/null
 +++ b/hw/audio/midiout.c
-@@ -0,0 +1,460 @@
+@@ -0,0 +1,462 @@
 +/*
 + * Host MIDI output support for the MPU-401 device.
 + *
@@ -72,7 +72,9 @@ index 0000000000..41d54fc137
 +
 +static void midiout_send_short(MidiOut *s, DWORD msg)
 +{
-+    MMRESULT ret = midiOutShortMsg(s->handle, msg);
++    MMRESULT ret;
++
++    ret = midiOutShortMsg(s->handle, msg);
 +
 +    if (ret == MMSYSERR_NOERROR) {
 +        trace_midiout_short(msg);
@@ -4236,10 +4238,42 @@ index 6c0610ff41..546fe2a508 100644
  
  type_init(via_ide_register_types)
 diff --git a/hw/intc/i8259.c b/hw/intc/i8259.c
-index 6c784ef2a4..e47321f47e 100644
+index 6c784ef2a4..95815bcf94 100644
 --- a/hw/intc/i8259.c
 +++ b/hw/intc/i8259.c
-@@ -418,6 +418,20 @@ static void i8259_realize(DeviceState *dev, Error **errp)
+@@ -156,7 +156,19 @@ static void i8259_set_irq(void *opaque, int irq, int level)
+         /* edge triggered */
+         if (level) {
+             if ((cs->last_irr & mask) == 0) {
+-                cs->irr |= mask;
++                if (cs->irr & mask) {
++                    /*
++                     * The PIT raised IRQ0 again before the guest
++                     * acknowledged the previous tick.  Keep the missed
++                     * tick so it can be replayed after the acknowledge;
++                     * the guest's clock counts these edges.
++                     */
++                    if (cs->master && irq == 0 && cs->pit_tick_pending < 255) {
++                        cs->pit_tick_pending++;
++                    }
++                } else {
++                    cs->irr |= mask;
++                }
+             }
+             cs->last_irr |= mask;
+         } else {
+@@ -179,6 +191,10 @@ static void i8259_intack(I8259CommonState *cs, int irq)
+     /* We don't clear a level sensitive interrupt here */
+     if (!cs->ltim && !(cs->elcr & (1 << irq))) {
+         cs->irr &= ~(1 << irq);
++        if (irq == 0 && cs->master && cs->pit_tick_pending) {
++            cs->pit_tick_pending--;
++            cs->irr |= (1 << irq);
++        }
+     }
+     i8259_update_irq(cs);
+ }
+@@ -418,6 +434,20 @@ static void i8259_realize(DeviceState *dev, Error **errp)
      k->parent_realize(dev, errp);
  }
  
@@ -4260,6 +4294,18 @@ index 6c784ef2a4..e47321f47e 100644
  qemu_irq *i8259_init(ISABus *bus, qemu_irq parent_irq_in)
  {
      qemu_irq *irq_set;
+diff --git a/hw/intc/i8259_common.c b/hw/intc/i8259_common.c
+index ee325a659a..975e73af36 100644
+--- a/hw/intc/i8259_common.c
++++ b/hw/intc/i8259_common.c
+@@ -48,6 +48,7 @@ void i8259_common_reset(I8259CommonState *cs)
+     cs->special_fully_nested_mode = 0;
+     cs->init4 = 0;
+     cs->single_mode = 0;
++    cs->pit_tick_pending = 0;
+     /* Note: ELCR and LTIM are not reset */
+ }
+ 
 diff --git a/hw/isa/vt82c686.c b/hw/isa/vt82c686.c
 index 99be41d0ad..1d75f30afd 100644
 --- a/hw/isa/vt82c686.c
@@ -4856,6 +4902,25 @@ index 42d6f992ac..2f7f0b4ad7 100644
  qemu_irq *kvm_i8259_init(ISABus *bus);
  int pic_get_output(I8259PICState *s);
  int pic_read_irq(I8259PICState *s);
+diff --git a/include/hw/isa/i8259_internal.h b/include/hw/isa/i8259_internal.h
+index e0002843a1..e5d74157d6 100644
+--- a/include/hw/isa/i8259_internal.h
++++ b/include/hw/isa/i8259_internal.h
+@@ -44,6 +44,14 @@ struct I8259CommonState {
+     ISADevice parent_obj;
+ 
+     uint8_t last_irr; /* edge detection */
++    /*
++     * IRQ0 edges that arrived before the previous PIT tick was
++     * acknowledged.  QEMU's timer callback can be delayed by host
++     * scheduling, bunching several PIT pulses together; the guest uses
++     * these edges to count time, so they are replayed one per
++     * acknowledge instead of being dropped by the edge detector.
++     */
++    uint8_t pit_tick_pending;
+     uint8_t irr; /* interrupt request register */
+     uint8_t imr; /* interrupt mask register */
+     uint8_t isr; /* interrupt service register */
 diff --git a/include/hw/isa/vt82c686.h b/include/hw/isa/vt82c686.h
 index ace9e6650e..6f812168b2 100644
 --- a/include/hw/isa/vt82c686.h
