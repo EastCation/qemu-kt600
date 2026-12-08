@@ -1193,6 +1193,443 @@ index bc419aebf0..572fb5a382 100644
    'commit.c',
    'copy-before-write.c',
    'copy-on-read.c',
+diff --git a/hmp-commands.hx b/hmp-commands.hx
+index f0b8d8914c..7a0e8faa29 100644
+--- a/hmp-commands.hx
++++ b/hmp-commands.hx
+@@ -225,7 +225,8 @@ ERST
+         .name       = "change",
+         .args_type  = "device:B,force:-f,target:F,arg:s?,read-only-mode:s?",
+         .params     = "device [-f] filename [format [read-only-mode]]",
+-        .help       = "change a removable medium, optional format, use -f to force the operation",
++        .help       = "change a removable medium (use -f to force), or use "
++                      "change battery on|off|<0-100>",
+         .cmd        = hmp_change,
+     },
+ 
+@@ -264,6 +265,11 @@ SRST
+       (qemu) change vnc password
+       Password: ********
+ 
++  ``change battery on|off|``\ *percentage*
++
++    Start or stop charging, or set the remaining charge (0 to 100) of
++    the optional ``kt600`` ACPI battery.
++
+ ERST
+ 
+ #ifdef CONFIG_PIXMAN
+diff --git a/hw/acpi/battery-stub.c b/hw/acpi/battery-stub.c
+new file mode 100644
+index 0000000000..95bd74d805
+--- /dev/null
++++ b/hw/acpi/battery-stub.c
+@@ -0,0 +1,31 @@
++/*
++ * Stubs for the ACPI battery device, for builds without ACPI support.
++ *
++ * This is part of the personal MoeRain C-KT600L fork of QEMU and is not
++ * intended for upstream inclusion.
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2 or later.
++ * See the COPYING file in the top-level directory.
++ */
++
++#include "qemu/osdep.h"
++#include "hw/acpi/battery.h"
++
++void build_battery_aml(Aml *table)
++{
++}
++
++bool battery_get_status(BatteryStatus *status)
++{
++    return false;
++}
++
++void battery_set_charging(bool charging, Error **errp)
++{
++    error_setg(errp, "ACPI battery support is not available in this build");
++}
++
++void battery_set_charge(uint32_t charge, Error **errp)
++{
++    error_setg(errp, "ACPI battery support is not available in this build");
++}
+diff --git a/hw/acpi/battery.c b/hw/acpi/battery.c
+new file mode 100644
+index 0000000000..1b2cb17e6b
+--- /dev/null
++++ b/hw/acpi/battery.c
+@@ -0,0 +1,331 @@
++/*
++ * ACPI Control Method Battery (PNP0C0A)
++ *
++ * Emulates a single smart battery for the MoeRain C-KT600L machine.  The
++ * guest-visible state lives in a small I/O port window which the DSDT
++ * exposes through _STA / _BIF / _BST, so Windows and Linux see a real
++ * Control Method Battery instead of nothing at all.
++ *
++ * This is part of the personal MoeRain C-KT600L fork of QEMU and is not
++ * intended for upstream inclusion.
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2 or later.
++ * See the COPYING file in the top-level directory.
++ */
++
++#include "qemu/osdep.h"
++#include "hw/acpi/battery.h"
++#include "hw/acpi/acpi.h"
++#include "hw/acpi/acpi_dev_interface.h"
++#include "hw/core/boards.h"
++#include "hw/core/qdev-properties.h"
++#include "hw/isa/vt82c686.h"
++#include "migration/vmstate.h"
++#include "qemu/module.h"
++#include "system/address-spaces.h"
++#include "trace.h"
++
++/* Register offsets inside the I/O port window. */
++#define BAT_REG_STATUS   0x00   /* bit0 discharging, bit1 charging, bit2 critical */
++#define BAT_REG_PRESENT  0x01
++#define BAT_REG_REMAIN   0x02   /* 16-bit remaining capacity, mAh */
++#define BAT_REG_RATE     0x04   /* 16-bit present rate, mA */
++#define BAT_REG_VOLTAGE  0x06   /* 16-bit present voltage, mV */
++
++/* Rough numbers for a 10.8 V, 4400 mAh 6-cell pack. */
++#define BATTERY_CHARGE_RATE     2800 /* mA while charging */
++#define BATTERY_DISCHARGE_RATE  1200 /* mA while on battery */
++
++#define BATTERY_CRITICAL_CHARGE 3    /* percent */
++
++OBJECT_DECLARE_SIMPLE_TYPE(BatteryState, BATTERY)
++
++struct BatteryState {
++    DeviceState parent_obj;
++
++    MemoryRegion io;
++    uint32_t iobase;
++
++    /* guest-visible state, settable with the HMP "change battery" command */
++    uint32_t charge;
++    bool charging;
++    bool present;
++};
++
++/* Only a single battery is supported; it is created from the command line. */
++static BatteryState *battery_dev;
++
++static void battery_fill_regs(BatteryState *s, uint8_t *regs)
++{
++    uint32_t remain, rate;
++    uint8_t status = 0;
++
++    memset(regs, 0, BATTERY_IO_SIZE);
++    if (!s->present) {
++        return;
++    }
++
++    regs[BAT_REG_PRESENT] = 1;
++    remain = s->charge * BATTERY_DESIGN_CAPACITY / 100;
++
++    if (s->charge < 100) {
++        if (s->charging) {
++            status |= 0x2;      /* discharging bit is 0, charging bit is 1 */
++            rate = BATTERY_CHARGE_RATE;
++        } else {
++            status |= 0x1;
++            rate = BATTERY_DISCHARGE_RATE;
++        }
++    } else {
++        rate = 0;               /* fully charged, neither charging nor draining */
++    }
++    if (s->charge <= BATTERY_CRITICAL_CHARGE) {
++        status |= 0x4;
++    }
++
++    regs[BAT_REG_STATUS] = status;
++    regs[BAT_REG_REMAIN] = remain & 0xff;
++    regs[BAT_REG_REMAIN + 1] = remain >> 8;
++    regs[BAT_REG_RATE] = rate & 0xff;
++    regs[BAT_REG_RATE + 1] = rate >> 8;
++    regs[BAT_REG_VOLTAGE] = BATTERY_DESIGN_VOLTAGE & 0xff;
++    regs[BAT_REG_VOLTAGE + 1] = BATTERY_DESIGN_VOLTAGE >> 8;
++}
++
++static uint64_t battery_io_read(void *opaque, hwaddr addr, unsigned size)
++{
++    BatteryState *s = opaque;
++    uint8_t regs[BATTERY_IO_SIZE];
++    uint64_t val = 0;
++    unsigned i;
++
++    battery_fill_regs(s, regs);
++    for (i = 0; i < size && addr + i < BATTERY_IO_SIZE; i++) {
++        val |= (uint64_t)regs[addr + i] << (8 * i);
++    }
++    trace_battery_io_read((uint32_t)addr, (uint32_t)val);
++    return val;
++}
++
++static void battery_io_write(void *opaque, hwaddr addr, uint64_t val,
++                             unsigned size)
++{
++    /* All registers are read-only; writes are simply ignored. */
++    trace_battery_io_write((uint32_t)addr, (uint32_t)val);
++}
++
++static const MemoryRegionOps battery_io_ops = {
++    .read = battery_io_read,
++    .write = battery_io_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .impl = {
++        .min_access_size = 1,
++        .max_access_size = 4,
++    },
++    .valid = {
++        .min_access_size = 1,
++        .max_access_size = 4,
++    },
++};
++
++static void battery_notify(void)
++{
++    Object *pm = object_resolve_type_unambiguous(TYPE_VIA_PM, NULL);
++
++    if (pm) {
++        acpi_send_event(DEVICE(pm), ACPI_BATTERY_STATUS);
++    }
++}
++
++static void battery_realize(DeviceState *dev, Error **errp)
++{
++    BatteryState *s = BATTERY(dev);
++
++    if (!object_dynamic_cast(qdev_get_machine(), MACHINE_TYPE_NAME("kt600"))) {
++        error_setg(errp, "battery: only the kt600 machine is supported");
++        return;
++    }
++    if (s->charge > 100) {
++        error_setg(errp, "battery: 'charge' must be between 0 and 100");
++        return;
++    }
++    if (s->iobase > UINT16_MAX - (BATTERY_IO_SIZE - 1)) {
++        error_setg(errp, "battery: I/O window must fit within 16-bit port space");
++        return;
++    }
++    if (battery_dev) {
++        error_setg(errp, "battery: only one battery is supported");
++        return;
++    }
++
++    memory_region_init_io(&s->io, OBJECT(s), &battery_io_ops, s,
++                          "acpi-battery", BATTERY_IO_SIZE);
++    memory_region_add_subregion(get_system_io(), s->iobase, &s->io);
++
++    battery_dev = s;
++}
++
++static const Property battery_properties[] = {
++    DEFINE_PROP_UINT32("iobase", BatteryState, iobase, BATTERY_IO_BASE),
++    DEFINE_PROP_UINT32("charge", BatteryState, charge, 100),
++    DEFINE_PROP_BOOL("charging", BatteryState, charging, false),
++    DEFINE_PROP_BOOL("present", BatteryState, present, true),
++};
++
++static const VMStateDescription vmstate_battery = {
++    .name = TYPE_BATTERY,
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .fields = (const VMStateField[]) {
++        VMSTATE_UINT32(charge, BatteryState),
++        VMSTATE_BOOL(charging, BatteryState),
++        VMSTATE_BOOL(present, BatteryState),
++        VMSTATE_END_OF_LIST()
++    },
++};
++
++static void battery_class_init(ObjectClass *klass, const void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++
++    dc->realize = battery_realize;
++    dc->desc = "ACPI control method battery";
++    dc->hotpluggable = false;
++    device_class_set_props(dc, battery_properties);
++    dc->vmsd = &vmstate_battery;
++    set_bit(DEVICE_CATEGORY_MISC, dc->categories);
++}
++
++static const TypeInfo battery_info = {
++    .name          = TYPE_BATTERY,
++    .parent        = TYPE_DEVICE,
++    .instance_size = sizeof(BatteryState),
++    .class_init    = battery_class_init,
++};
++
++static void battery_register_types(void)
++{
++    type_register_static(&battery_info);
++}
++
++type_init(battery_register_types)
++
++bool battery_get_status(BatteryStatus *status)
++{
++    if (!battery_dev) {
++        return false;
++    }
++    status->charge = battery_dev->charge;
++    status->charging = battery_dev->charging;
++    status->present = battery_dev->present;
++    return true;
++}
++
++void battery_set_charging(bool charging, Error **errp)
++{
++    if (!battery_dev) {
++        error_setg(errp, "no battery device was created");
++        return;
++    }
++    battery_dev->charging = charging;
++    battery_notify();
++}
++
++void battery_set_charge(uint32_t charge, Error **errp)
++{
++    if (!battery_dev) {
++        error_setg(errp, "no battery device was created");
++        return;
++    }
++    if (charge > 100) {
++        error_setg(errp, "battery charge must be between 0 and 100");
++        return;
++    }
++    battery_dev->charge = charge;
++    battery_notify();
++}
++
++static void build_battery_device(Aml *scope, uint32_t iobase)
++{
++    const char *const status_fields[] = { "BSTS", "BPRT", "BRCP", "BVLT" };
++    Aml *dev = aml_device("BAT0");
++    Aml *method, *field, *pkg, *ifctx;
++    Aml *status = aml_local(0);
++    size_t i;
++
++    aml_append(dev, aml_name_decl("_HID", aml_eisaid("PNP0C0A")));
++    aml_append(dev, aml_name_decl("_UID", aml_int(1)));
++
++    aml_append(dev, aml_operation_region("BATR", AML_SYSTEM_IO,
++                                         aml_int(iobase), BATTERY_IO_SIZE));
++    field = aml_field("BATR", AML_BYTE_ACC, AML_NOLOCK, AML_PRESERVE);
++    aml_append(field, aml_named_field("BSTS", 8));  /* _BST state bits */
++    aml_append(field, aml_named_field("BPRS", 8));  /* battery present */
++    aml_append(field, aml_named_field("BRCP", 16)); /* remaining capacity */
++    aml_append(field, aml_named_field("BPRT", 16)); /* present rate */
++    aml_append(field, aml_named_field("BVLT", 16)); /* present voltage */
++    aml_append(dev, field);
++
++    method = aml_method("_STA", 0, AML_SERIALIZED);
++    ifctx = aml_if(aml_equal(aml_name("BPRS"), aml_int(0)));
++    aml_append(ifctx, aml_return(aml_int(0x0F)));
++    aml_append(method, ifctx);
++    aml_append(method, aml_return(aml_int(0x1F)));
++    aml_append(dev, method);
++
++    method = aml_method("_BIF", 0, AML_SERIALIZED);
++    pkg = aml_package(13);
++    aml_append(pkg, aml_int(1));                    /* power unit: mA */
++    aml_append(pkg, aml_int(BATTERY_DESIGN_CAPACITY));
++    aml_append(pkg, aml_int(BATTERY_DESIGN_CAPACITY));
++    aml_append(pkg, aml_int(1));                    /* rechargeable */
++    aml_append(pkg, aml_int(BATTERY_DESIGN_VOLTAGE));
++    aml_append(pkg, aml_int(BATTERY_DESIGN_CAPACITY / 10)); /* warning */
++    aml_append(pkg, aml_int(BATTERY_DESIGN_CAPACITY / 20)); /* low */
++    aml_append(pkg, aml_int(BATTERY_DESIGN_CAPACITY / 100)); /* granularity 1 */
++    aml_append(pkg, aml_int(BATTERY_DESIGN_CAPACITY / 100)); /* granularity 2 */
++    aml_append(pkg, aml_string("C-KT600L"));        /* model number */
++    aml_append(pkg, aml_string("0001"));            /* serial number */
++    aml_append(pkg, aml_string("LION"));            /* battery type */
++    aml_append(pkg, aml_string("MoeRain"));         /* OEM information */
++    aml_append(method, aml_return(pkg));
++    aml_append(dev, method);
++
++    method = aml_method("_BST", 0, AML_SERIALIZED);
++    /* XP needs the field values, not names embedded in the package. */
++    pkg = aml_package(ARRAY_SIZE(status_fields));
++    for (i = 0; i < ARRAY_SIZE(status_fields); i++) {
++        aml_append(pkg, aml_int(0));
++    }
++    aml_append(method, aml_store(pkg, status));
++    for (i = 0; i < ARRAY_SIZE(status_fields); i++) {
++        aml_append(method, aml_store(aml_name("%s", status_fields[i]),
++                                     aml_index(status, aml_int(i))));
++    }
++    aml_append(method, aml_return(status));
++    aml_append(dev, method);
++
++    aml_append(scope, dev);
++}
++
++void build_battery_aml(Aml *table)
++{
++    Aml *scope, *method;
++    char gpe_name[8];
++
++    if (!battery_dev) {
++        return;
++    }
++
++    scope = aml_scope("\\_SB");
++    build_battery_device(scope, battery_dev->iobase);
++    aml_append(table, scope);
++
++    /* Notify BAT0 (0x80 = battery state changed) when the GPE fires. */
++    snprintf(gpe_name, sizeof(gpe_name), "_E%02X", BATTERY_GPE_BIT);
++    scope = aml_scope("\\_GPE");
++    method = aml_method(gpe_name, 0, AML_NOTSERIALIZED);
++    aml_append(method, aml_notify(aml_name("\\_SB.BAT0"), aml_int(0x80)));
++    aml_append(scope, method);
++    aml_append(table, scope);
++}
+diff --git a/hw/acpi/meson.build b/hw/acpi/meson.build
+index 09ad488a04..45676ed01f 100644
+--- a/hw/acpi/meson.build
++++ b/hw/acpi/meson.build
+@@ -21,6 +21,7 @@ acpi_ss.add(when: 'CONFIG_ACPI_HMAT', if_true: files('hmat.c'))
+ acpi_ss.add(when: 'CONFIG_ACPI_APEI', if_true: files('ghes.c'))
+ stub_ss.add(files('ghes-stub.c'))
+ acpi_ss.add(when: 'CONFIG_ACPI_PIIX4', if_true: files('piix4.c'))
++acpi_ss.add(when: 'CONFIG_ACPI', if_true: files('battery.c'))
+ acpi_ss.add(when: 'CONFIG_ACPI_PCI_BRIDGE', if_true: files('pci-bridge.c'))
+ acpi_ss.add(when: 'CONFIG_ACPI_PCIHP', if_true: files('pcihp.c'))
+ stub_ss.add(files('acpi-pci-hotplug-stub.c'))
+@@ -35,7 +36,8 @@ acpi_ss.add(when: 'CONFIG_WDT_SBSA', if_true: files('wdat-gwdt.c'))
+ if have_tpm
+   acpi_ss.add(files('tpm.c'))
+ endif
+-stub_ss.add(files('acpi-stub.c', 'aml-build-stub.c', 'ghes-stub.c'))
++stub_ss.add(files('acpi-stub.c', 'aml-build-stub.c', 'ghes-stub.c',
++                  'battery-stub.c'))
+ stub_ss.add(files('pci-bridge-stub.c'))
+ stub_ss.add(files('wdat-gwdt-stub.c'))
+ system_ss.add_all(when: 'CONFIG_ACPI', if_true: acpi_ss)
+diff --git a/hw/acpi/trace-events b/hw/acpi/trace-events
+index edc93e703c..bd1ad3a181 100644
+--- a/hw/acpi/trace-events
++++ b/hw/acpi/trace-events
+@@ -17,6 +17,10 @@ mhp_acpi_clear_remove_evt(uint32_t slot) "slot[0x%"PRIx32"] clear remove event"
+ mhp_acpi_pc_dimm_deleted(uint32_t slot) "slot[0x%"PRIx32"] pc-dimm deleted"
+ mhp_acpi_pc_dimm_delete_failed(uint32_t slot) "slot[0x%"PRIx32"] pc-dimm delete failed"
+ 
++# battery.c
++battery_io_read(uint32_t addr, uint32_t val) "addr: 0x%02" PRIx32 " ==> 0x%08" PRIx32
++battery_io_write(uint32_t addr, uint32_t val) "addr: 0x%02" PRIx32 " <== 0x%08" PRIx32
++
+ # core.c
+ acpi_gpe_en_ioport_readb(uint32_t addr, uint8_t val) "addr: 0x%" PRIx32 " ==> 0x%02" PRIx8
+ acpi_gpe_en_ioport_writeb(uint32_t addr, uint8_t val) "addr: 0x%" PRIx32 " <== 0x%02" PRIx8
 diff --git a/hw/audio/Kconfig b/hw/audio/Kconfig
 index ed93fa2698..c56b17bb0d 100644
 --- a/hw/audio/Kconfig
@@ -2208,10 +2645,18 @@ index e27d8816e5..f121773463 100644
      bool
      default y
 diff --git a/hw/i386/acpi-build.c b/hw/i386/acpi-build.c
-index 9855154349..2600174ab3 100644
+index 9855154349..478b971a0f 100644
 --- a/hw/i386/acpi-build.c
 +++ b/hw/i386/acpi-build.c
-@@ -47,6 +47,7 @@
+@@ -39,6 +39,7 @@
+ #include "hw/nvram/fw_cfg.h"
+ #include "hw/acpi/bios-linker-loader.h"
+ #include "hw/acpi/acpi_aml_interface.h"
++#include "hw/acpi/battery.h"
+ #include "hw/input/i8042.h"
+ #include "hw/acpi/memory_hotplug.h"
+ #include "system/tpm.h"
+@@ -47,6 +48,7 @@
  #include "hw/acpi/vmclock.h"
  #include "hw/acpi/erst.h"
  #include "hw/acpi/piix4.h"
@@ -2219,7 +2664,7 @@ index 9855154349..2600174ab3 100644
  #include "system/tpm_backend.h"
  #include "hw/rtc/mc146818rtc_regs.h"
  #include "migration/vmstate.h"
-@@ -200,7 +201,8 @@ static void acpi_get_pm_info(MachineState *machine, AcpiPmInfo *pm)
+@@ -200,7 +202,8 @@ static void acpi_get_pm_info(MachineState *machine, AcpiPmInfo *pm)
  {
      Object *piix = object_resolve_type_unambiguous(TYPE_PIIX4_PM, NULL);
      Object *lpc = object_resolve_type_unambiguous(TYPE_ICH9_LPC_DEVICE, NULL);
@@ -2229,7 +2674,7 @@ index 9855154349..2600174ab3 100644
      QObject *o;
      pm->cpu_hp_io_base = 0;
      pm->pcihp_io_base = 0;
-@@ -211,7 +213,7 @@ static void acpi_get_pm_info(MachineState *machine, AcpiPmInfo *pm)
+@@ -211,7 +214,7 @@ static void acpi_get_pm_info(MachineState *machine, AcpiPmInfo *pm)
  
      assert(obj);
      init_common_fadt_data(machine, obj, &pm->fadt);
@@ -2238,7 +2683,7 @@ index 9855154349..2600174ab3 100644
          /* w2k requires FADT(rev1) or it won't boot, keep PC compatible */
          pm->fadt.rev = 1;
          pm->cpu_hp_io_base = PIIX4_CPU_HOTPLUG_IO_BASE;
-@@ -620,6 +622,113 @@ static Aml *build_irq_status_method(void)
+@@ -620,6 +623,113 @@ static Aml *build_irq_status_method(void)
      return method;
  }
  
@@ -2352,7 +2797,7 @@ index 9855154349..2600174ab3 100644
  static void build_piix4_pci0_int(Aml *table)
  {
      Aml *dev;
-@@ -860,6 +969,7 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
+@@ -860,6 +970,7 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
      Object *i440fx = object_resolve_type_unambiguous(TYPE_I440FX_PCI_HOST_BRIDGE,
                                                       NULL);
      Object *q35 = object_resolve_type_unambiguous(TYPE_Q35_HOST_DEVICE, NULL);
@@ -2360,7 +2805,7 @@ index 9855154349..2600174ab3 100644
      CrsRangeEntry *entry;
      Aml *dsdt, *sb_scope, *scope, *dev, *method, *field, *pkg, *crs;
      CrsRangeSet crs_range_set;
-@@ -898,7 +1008,11 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
+@@ -898,7 +1009,11 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
          if (pm->pcihp_bridge_en || pm->pcihp_root_en) {
              build_acpi_pci_hotplug(dsdt, AML_SYSTEM_IO, pm->pcihp_io_base);
          }
@@ -2373,6 +2818,15 @@ index 9855154349..2600174ab3 100644
      } else if (q35) {
          sb_scope = aml_scope("_SB");
          dev = aml_device("PCI0");
+@@ -967,6 +1082,8 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
+     }
+     aml_append(dsdt, scope);
+ 
++    build_battery_aml(dsdt);
++
+     {
+         CPUHotplugFeatures opts = {
+             .acpi_1_compatible = true,
 diff --git a/hw/i386/hayes-modem.c b/hw/i386/hayes-modem.c
 new file mode 100644
 index 0000000000..bc4a495ff2
@@ -7074,27 +7528,34 @@ index ee325a659a..975e73af36 100644
  }
  
 diff --git a/hw/isa/vt82c686.c b/hw/isa/vt82c686.c
-index 99be41d0ad..1d75f30afd 100644
+index 99be41d0ad..e9ef7f5967 100644
 --- a/hw/isa/vt82c686.c
 +++ b/hw/isa/vt82c686.c
-@@ -32,6 +32,8 @@
+@@ -32,6 +32,9 @@
  #include "migration/vmstate.h"
  #include "hw/isa/apm.h"
  #include "hw/acpi/acpi.h"
++#include "hw/acpi/acpi_dev_interface.h"
 +#include "hw/acpi/acpi_aml_interface.h"
 +#include "hw/acpi/aml-build.h"
  #include "hw/i2c/pm_smbus.h"
  #include "qapi/error.h"
  #include "qemu/log.h"
-@@ -40,7 +42,6 @@
+@@ -40,21 +43,35 @@
  #include "qemu/timer.h"
  #include "trace.h"
  
 -#define TYPE_VIA_PM "via-pm"
  OBJECT_DECLARE_SIMPLE_TYPE(ViaPMState, VIA_PM)
  
++/* General Purpose Event 0 block, same window as the PIIX4 uses. */
++#define VIA_GPE_BASE 0xafe0
++#define VIA_GPE_LEN  4
++
  struct ViaPMState {
-@@ -49,12 +50,22 @@ struct ViaPMState {
+     PCIDevice dev;
+     MemoryRegion io;
++    MemoryRegion io_gpe;
      ACPIREGS ar;
      APMState apm;
      PMSMBus smb;
@@ -7117,15 +7578,51 @@ index 99be41d0ad..1d75f30afd 100644
      memory_region_transaction_begin();
      memory_region_set_address(&s->io, pmbase);
      memory_region_set_enabled(&s->io, s->dev.config[0x41] & BIT(7));
-@@ -151,6 +162,7 @@ static void pm_update_sci(ViaPMState *s)
+@@ -150,7 +167,9 @@ static void pm_update_sci(ViaPMState *s)
+                   (ACPI_BITMASK_RT_CLOCK_ENABLE |
                     ACPI_BITMASK_POWER_BUTTON_ENABLE |
                     ACPI_BITMASK_GLOBAL_LOCK_ENABLE |
-                    ACPI_BITMASK_TIMER_ENABLE)) != 0);
+-                   ACPI_BITMASK_TIMER_ENABLE)) != 0);
++                   ACPI_BITMASK_TIMER_ENABLE)) != 0) ||
++                ((s->ar.gpe.sts[0] & s->ar.gpe.en[0]) != 0);
 +    qemu_set_irq(s->sci_irq, sci_level);
      if (pci_get_byte(s->dev.config + PCI_INTERRUPT_PIN)) {
          /*
           * FIXME:
-@@ -181,7 +193,13 @@ static void via_pm_reset(DeviceState *d)
+@@ -168,6 +187,32 @@ static void pm_update_sci(ViaPMState *s)
+                        !(pmsts & ACPI_BITMASK_TIMER_STATUS));
+ }
+ 
++static uint64_t via_gpe_read(void *opaque, hwaddr addr, unsigned width)
++{
++    ViaPMState *s = opaque;
++
++    return acpi_gpe_ioport_readb(&s->ar, addr);
++}
++
++static void via_gpe_write(void *opaque, hwaddr addr, uint64_t val,
++                          unsigned width)
++{
++    ViaPMState *s = opaque;
++
++    acpi_gpe_ioport_writeb(&s->ar, addr, val);
++    pm_update_sci(s);
++}
++
++static const MemoryRegionOps via_gpe_ops = {
++    .read = via_gpe_read,
++    .write = via_gpe_write,
++    .valid.min_access_size = 1,
++    .valid.max_access_size = 4,
++    .impl.min_access_size = 1,
++    .impl.max_access_size = 1,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++};
++
+ static void pm_tmr_timer(ACPIREGS *ar)
+ {
+     ViaPMState *s = container_of(ar, ViaPMState, ar);
+@@ -181,13 +226,20 @@ static void via_pm_reset(DeviceState *d)
      memset(s->dev.config + PCI_CONFIG_HEADER_SIZE, 0,
             PCI_CONFIG_SPACE_SIZE - PCI_CONFIG_HEADER_SIZE);
      /* Power Management IO base */
@@ -7140,7 +7637,14 @@ index 99be41d0ad..1d75f30afd 100644
      /* SMBus IO base */
      pci_set_long(s->dev.config + 0x90, 1);
  
-@@ -200,6 +218,7 @@ static void via_pm_realize(PCIDevice *dev, Error **errp)
+     acpi_pm1_evt_reset(&s->ar);
+     acpi_pm1_cnt_reset(&s->ar);
+     acpi_pm_tmr_reset(&s->ar);
++    acpi_gpe_reset(&s->ar);
+     pm_update_sci(s);
+ 
+     pm_io_space_update(s);
+@@ -200,6 +252,7 @@ static void via_pm_realize(PCIDevice *dev, Error **errp)
  
      pci_set_word(dev->config + PCI_STATUS, PCI_STATUS_FAST_BACK |
                   PCI_STATUS_DEVSEL_MEDIUM);
@@ -7148,21 +7652,27 @@ index 99be41d0ad..1d75f30afd 100644
  
      pm_smbus_init(DEVICE(s), &s->smb, false);
      memory_region_add_subregion(pci_address_space_io(dev), 0, &s->smb.io);
-@@ -213,9 +232,37 @@ static void via_pm_realize(PCIDevice *dev, Error **errp)
+@@ -213,7 +266,53 @@ static void via_pm_realize(PCIDevice *dev, Error **errp)
  
      acpi_pm_tmr_init(&s->ar, pm_tmr_timer, &s->io);
      acpi_pm1_evt_init(&s->ar, pm_tmr_timer, &s->io);
 -    acpi_pm1_cnt_init(&s->ar, &s->io, false, false, 2, false);
 +    acpi_pm1_cnt_init(&s->ar, &s->io, false, false, 2, s->acpi_always_on);
++    acpi_gpe_init(&s->ar, VIA_GPE_LEN);
++
++    memory_region_init_io(&s->io_gpe, OBJECT(dev), &via_gpe_ops, s,
++                          "via-gpe0", VIA_GPE_LEN);
++    memory_region_add_subregion(pci_address_space_io(dev), VIA_GPE_BASE,
++                                &s->io_gpe);
 +
 +    /*
 +     * Properties consumed by the ACPI table builder.  VIA south bridges
-+     * route SCI to ISA IRQ 9 and do not implement a GPE0 block in this
-+     * model.
++     * route SCI to ISA IRQ 9.  GPE0 uses the same window as the PIIX4
++     * model so that GPE based events (such as the ACPI battery) work.
 +     */
 +    s->sci_int = 9;
-+    s->gpe0_blk = 0;
-+    s->gpe0_blk_len = 0;
++    s->gpe0_blk = VIA_GPE_BASE;
++    s->gpe0_blk_len = VIA_GPE_LEN;
 +    s->acpi_enable_cmd = 0xf1;   /* ACPI_ENABLE */
 +    s->acpi_disable_cmd = 0xf0;  /* ACPI_DISABLE */
 +    object_property_add_uint32_ptr(OBJECT(s), ACPI_PM_PROP_PM_IO_BASE,
@@ -7177,25 +7687,53 @@ index 99be41d0ad..1d75f30afd 100644
 +                                  &s->acpi_enable_cmd, OBJ_PROP_FLAG_READ);
 +    object_property_add_uint8_ptr(OBJECT(s), ACPI_PM_PROP_ACPI_DISABLE_CMD,
 +                                  &s->acpi_disable_cmd, OBJ_PROP_FLAG_READ);
- }
- 
++}
++
 +static const Property via_pm_properties[] = {
 +    DEFINE_PROP_BOOL("default-pm-base", ViaPMState, default_pm_base, false),
 +    DEFINE_PROP_BOOL("acpi-always-on", ViaPMState, acpi_always_on, false),
 +};
 +
++static void via_pm_ospm_status(AcpiDeviceIf *adev, ACPIOSTInfoList ***list)
++{
++    /* No ACPI hotplug slots are exposed through this interface. */
++}
++
++static void via_pm_send_gpe(AcpiDeviceIf *adev, AcpiEventStatusBits ev)
++{
++    ViaPMState *s = VIA_PM(adev);
++
++    acpi_send_gpe_event(&s->ar, s->sci_irq, ev);
+ }
+ 
  typedef struct via_pm_init_info {
-     uint16_t device_id;
- } ViaPMInitInfo;
-@@ -232,6 +279,7 @@ static void via_pm_class_init(ObjectClass *klass, const void *data)
+@@ -224,6 +323,7 @@ static void via_pm_class_init(ObjectClass *klass, const void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+     PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
++    AcpiDeviceIfClass *adevc = ACPI_DEVICE_IF_CLASS(klass);
+     const ViaPMInitInfo *info = data;
+ 
+     k->realize = via_pm_realize;
+@@ -232,6 +332,9 @@ static void via_pm_class_init(ObjectClass *klass, const void *data)
      k->device_id = info->device_id;
      k->class_id = PCI_CLASS_BRIDGE_OTHER;
      k->revision = 0x40;
++    adevc->ospm_status = via_pm_ospm_status;
++    adevc->send_event = via_pm_send_gpe;
 +    device_class_set_props(dc, via_pm_properties);
      device_class_set_legacy_reset(dc, via_pm_reset);
      /* Reason: part of VIA south bridge, does not exist stand alone */
      dc->user_creatable = false;
-@@ -593,17 +641,36 @@ OBJECT_DECLARE_SIMPLE_TYPE(ViaISAState, VIA_ISA)
+@@ -245,6 +348,7 @@ static const TypeInfo via_pm_info = {
+     .abstract      = true,
+     .interfaces = (const InterfaceInfo[]) {
+         { INTERFACE_CONVENTIONAL_PCI_DEVICE },
++        { TYPE_ACPI_DEVICE_IF },
+         { },
+     },
+ };
+@@ -593,17 +697,36 @@ OBJECT_DECLARE_SIMPLE_TYPE(ViaISAState, VIA_ISA)
  struct ViaISAState {
      PCIDevice dev;
  
@@ -7234,7 +7772,7 @@ index 99be41d0ad..1d75f30afd 100644
  };
  
  static const VMStateDescription vmstate_via = {
-@@ -620,12 +687,34 @@ static void via_isa_init(Object *obj)
+@@ -620,12 +743,34 @@ static void via_isa_init(Object *obj)
  {
      ViaISAState *s = VIA_ISA(obj);
  
@@ -7273,7 +7811,7 @@ index 99be41d0ad..1d75f30afd 100644
  }
  
  static const TypeInfo via_isa_info = {
-@@ -633,6 +722,7 @@ static const TypeInfo via_isa_info = {
+@@ -633,6 +778,7 @@ static const TypeInfo via_isa_info = {
      .parent        = TYPE_PCI_DEVICE,
      .instance_size = sizeof(ViaISAState),
      .instance_init = via_isa_init,
@@ -7281,7 +7819,7 @@ index 99be41d0ad..1d75f30afd 100644
      .abstract      = true,
      .interfaces    = (const InterfaceInfo[]) {
          { INTERFACE_CONVENTIONAL_PCI_DEVICE },
-@@ -730,9 +820,18 @@ static void via_isa_realize(PCIDevice *d, Error **errp)
+@@ -730,9 +876,18 @@ static void via_isa_realize(PCIDevice *d, Error **errp)
          return;
      }
  
@@ -7302,7 +7840,7 @@ index 99be41d0ad..1d75f30afd 100644
      i8257_dma_init(OBJECT(d), isa_bus, 0);
  
      /* RTC */
-@@ -749,7 +848,8 @@ static void via_isa_realize(PCIDevice *d, Error **errp)
+@@ -749,7 +904,8 @@ static void via_isa_realize(PCIDevice *d, Error **errp)
      }
  
      /* Super I/O */
@@ -7312,7 +7850,7 @@ index 99be41d0ad..1d75f30afd 100644
          return;
      }
  
-@@ -764,8 +864,24 @@ static void via_isa_realize(PCIDevice *d, Error **errp)
+@@ -764,8 +920,24 @@ static void via_isa_realize(PCIDevice *d, Error **errp)
      }
  
      /* Functions 2-3: USB Ports */
@@ -7339,7 +7877,7 @@ index 99be41d0ad..1d75f30afd 100644
          if (!qdev_realize(DEVICE(&s->uhci[i]), BUS(pci_bus), errp)) {
              return;
          }
-@@ -776,6 +892,8 @@ static void via_isa_realize(PCIDevice *d, Error **errp)
+@@ -776,6 +948,8 @@ static void via_isa_realize(PCIDevice *d, Error **errp)
      if (!qdev_realize(DEVICE(&s->pm), BUS(pci_bus), errp)) {
          return;
      }
@@ -7348,7 +7886,7 @@ index 99be41d0ad..1d75f30afd 100644
  
      /* Function 5: AC97 Audio */
      qdev_prop_set_int32(DEVICE(&s->ac97), "addr", d->devfn + 5);
-@@ -784,9 +902,12 @@ static void via_isa_realize(PCIDevice *d, Error **errp)
+@@ -784,9 +958,12 @@ static void via_isa_realize(PCIDevice *d, Error **errp)
      }
  
      /* Function 6: MC97 Modem */
@@ -7364,7 +7902,7 @@ index 99be41d0ad..1d75f30afd 100644
      }
  }
  
-@@ -799,7 +920,7 @@ static void vt82c686b_write_config(PCIDevice *d, uint32_t addr,
+@@ -799,7 +976,7 @@ static void vt82c686b_write_config(PCIDevice *d, uint32_t addr,
  
      trace_via_isa_write(addr, val, len);
      pci_default_write_config(d, addr, val, len);
@@ -7373,7 +7911,7 @@ index 99be41d0ad..1d75f30afd 100644
          /* BIT(1): enable or disable superio config io ports */
          via_superio_io_enable(&s->via_sio, val & BIT(1));
      }
-@@ -829,8 +950,14 @@ static void vt82c686b_init(Object *obj)
+@@ -829,8 +1006,14 @@ static void vt82c686b_init(Object *obj)
  {
      ViaISAState *s = VIA_ISA(obj);
  
@@ -7388,7 +7926,7 @@ index 99be41d0ad..1d75f30afd 100644
  }
  
  static void vt82c686b_class_init(ObjectClass *klass, const void *data)
-@@ -868,7 +995,7 @@ static void vt8231_write_config(PCIDevice *d, uint32_t addr,
+@@ -868,7 +1051,7 @@ static void vt8231_write_config(PCIDevice *d, uint32_t addr,
  
      trace_via_isa_write(addr, val, len);
      pci_default_write_config(d, addr, val, len);
@@ -7397,7 +7935,7 @@ index 99be41d0ad..1d75f30afd 100644
          /* BIT(2): enable or disable superio config io ports */
          via_superio_io_enable(&s->via_sio, val & BIT(2));
      }
-@@ -894,8 +1021,14 @@ static void vt8231_init(Object *obj)
+@@ -894,8 +1077,14 @@ static void vt8231_init(Object *obj)
  {
      ViaISAState *s = VIA_ISA(obj);
  
@@ -7412,7 +7950,7 @@ index 99be41d0ad..1d75f30afd 100644
  }
  
  static void vt8231_class_init(ObjectClass *klass, const void *data)
-@@ -925,6 +1058,124 @@ static const TypeInfo vt8231_isa_info = {
+@@ -925,6 +1114,124 @@ static const TypeInfo vt8231_isa_info = {
  };
  
  
@@ -7537,7 +8075,7 @@ index 99be41d0ad..1d75f30afd 100644
  static void vt82c686b_register_types(void)
  {
      type_register_static(&via_pm_info);
-@@ -936,6 +1187,7 @@ static void vt82c686b_register_types(void)
+@@ -936,6 +1243,7 @@ static void vt82c686b_register_types(void)
      type_register_static(&via_isa_info);
      type_register_static(&vt82c686b_isa_info);
      type_register_static(&vt8231_isa_info);
@@ -7792,6 +8330,73 @@ index 0000000000..3ffbe8a94c
 +int cdda_read_raw(BlockDriverState *bs, int64_t lba, uint8_t *buf, bool *audio);
 +
 +#endif /* BLOCK_CDDA_H */
+diff --git a/include/hw/acpi/acpi_dev_interface.h b/include/hw/acpi/acpi_dev_interface.h
+index 65debb90a8..d08e110c88 100644
+--- a/include/hw/acpi/acpi_dev_interface.h
++++ b/include/hw/acpi/acpi_dev_interface.h
+@@ -7,6 +7,7 @@
+ 
+ /* These values are part of guest ABI, and can not be changed */
+ typedef enum {
++    ACPI_BATTERY_STATUS = 1,
+     ACPI_PCI_HOTPLUG_STATUS = 2,
+     ACPI_CPU_HOTPLUG_STATUS = 4,
+     ACPI_MEMORY_HOTPLUG_STATUS = 8,
+diff --git a/include/hw/acpi/battery.h b/include/hw/acpi/battery.h
+new file mode 100644
+index 0000000000..d89c8af560
+--- /dev/null
++++ b/include/hw/acpi/battery.h
+@@ -0,0 +1,49 @@
++/*
++ * ACPI Control Method Battery (PNP0C0A)
++ *
++ * This is part of the personal MoeRain C-KT600L fork of QEMU and is not
++ * intended for upstream inclusion.
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2 or later.
++ * See the COPYING file in the top-level directory.
++ */
++
++#ifndef HW_ACPI_BATTERY_H
++#define HW_ACPI_BATTERY_H
++
++#include "hw/acpi/aml-build.h"
++#include "qapi/error.h"
++
++#define TYPE_BATTERY "battery"
++
++/*
++ * GPE0 bit used to tell the guest that the battery state changed.  Bit 0
++ * is the only one not already claimed by another QEMU ACPI event (PCI
++ * hotplug uses bit 1, CPU hotplug bit 2, memory hotplug bit 3, NVDIMM
++ * bit 4 and VM generation ID bit 5).
++ */
++#define BATTERY_GPE_BIT 0
++
++/* Design data reported through _BIF. */
++#define BATTERY_DESIGN_CAPACITY  4400  /* mAh */
++#define BATTERY_DESIGN_VOLTAGE   10800 /* mV */
++
++/* I/O port window through which the DSDT reads the battery state. */
++#define BATTERY_IO_BASE 0x0b00
++#define BATTERY_IO_SIZE 16
++
++typedef struct BatteryStatus {
++    uint32_t charge;        /* remaining charge, percent */
++    bool charging;
++    bool present;
++} BatteryStatus;
++
++/* Append the PNP0C0A device and its GPE handler to the DSDT. */
++void build_battery_aml(Aml *table);
++
++/* Monitor-facing state accessors. */
++bool battery_get_status(BatteryStatus *status);
++void battery_set_charging(bool charging, Error **errp);
++void battery_set_charge(uint32_t charge, Error **errp);
++
++#endif /* HW_ACPI_BATTERY_H */
 diff --git a/include/hw/ide/ide-bus.h b/include/hw/ide/ide-bus.h
 index 121b455fcd..713f6f79e0 100644
 --- a/include/hw/ide/ide-bus.h
@@ -7936,6 +8541,70 @@ index 477609ed62..c4da8b7404 100644
  
  #define PCI_VENDOR_ID_MARVELL            0x11ab
  #define PCI_DEVICE_ID_MARVELL_MV6436X    0x6460
+diff --git a/monitor/hmp-cmds.c b/monitor/hmp-cmds.c
+index 9b1b94f8ea..5b6bbed53a 100644
+--- a/monitor/hmp-cmds.c
++++ b/monitor/hmp-cmds.c
+@@ -42,6 +42,7 @@
+ #include "system/system.h"
+ #include "system/tcg.h"
+ #include "disas/disas.h"
++#include "hw/acpi/battery.h"
+ 
+ /* Please update hmp-commands.hx when adding or changing commands */
+ #ifdef CONFIG_HMP
+@@ -201,6 +202,41 @@ void hmp_cont(MonitorHMP *hmp, const QDict *qdict)
+     hmp_handle_error(hmp, err);
+ }
+ 
++static void hmp_change_battery(MonitorHMP *hmp, const char *target,
++                               Error **errp)
++{
++    BatteryStatus status;
++
++    if (!battery_get_status(&status)) {
++        error_setg(errp, "no battery device is present");
++        return;
++    }
++
++    if (!strcmp(target, "on")) {
++        battery_set_charging(true, errp);
++    } else if (!strcmp(target, "off")) {
++        battery_set_charging(false, errp);
++    } else {
++        unsigned int value;
++
++        if (!g_ascii_isdigit(*target) ||
++            qemu_strtoui(target, NULL, 10, &value) || value > 100) {
++            error_setg(errp, "battery: expected 'on', 'off' or a charge "
++                       "percentage between 0 and 100");
++            return;
++        }
++        battery_set_charge(value, errp);
++    }
++    if (*errp) {
++        return;
++    }
++
++    battery_get_status(&status);
++    monitor_hmp_printf(hmp, "battery: %u%%%s%s\n", status.charge,
++                       status.charging ? ", charging" : "",
++                       status.present ? "" : ", not present");
++}
++
+ void hmp_change(MonitorHMP *hmp, const QDict *qdict)
+ {
+     const char *device = qdict_get_str(qdict, "device");
+@@ -210,6 +246,9 @@ void hmp_change(MonitorHMP *hmp, const QDict *qdict)
+     bool force = qdict_get_try_bool(qdict, "force", false);
+     Error *err = NULL;
+ 
++    if (strcmp(device, "battery") == 0) {
++        hmp_change_battery(hmp, target, &err);
++    } else
+ #ifdef CONFIG_VNC
+     if (strcmp(device, "vnc") == 0) {
+         hmp_change_vnc(hmp, device, target, arg, read_only, force, &err);
 diff --git a/target/i386/cpu.c b/target/i386/cpu.c
 index 40974bee26..0d0008fc38 100644
 --- a/target/i386/cpu.c

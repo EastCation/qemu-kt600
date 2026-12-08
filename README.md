@@ -17,6 +17,7 @@
 | Windows XP SP3 安装 + 启动 | ✅ 已验证（中文版，PATA 主盘） |
 | Alpine Linux 6.6 32 位启动 | ✅ 已验证（串口登录） |
 | ACPI（VIA PM / PIRQ） | ✅ 无 Error/Warning，link 10/10/11/11 |
+| ACPI 电池（可选） | ✅ Windows XP SP3 和 Linux 可读取电量与充电状态 |
 | PS/2 键盘 / 鼠标 | ✅ 已验证 |
 | SATA（VT6420，`sata_via` / `viamraid`） | ✅ Linux 链路 up；Windows `viamraid` 驱动正常启动（BAR5 为 I/O 空间，单盘可用）；ReactOS 0.4.15 安装程序可进入 usetup |
 | SiI3114 4 口 SATA（可选，BIOS 启动） | ✅ 四个口均可由卡上 option ROM 启动；Linux `sata_sil` 四盘原生模式已验证 |
@@ -203,6 +204,30 @@ qemu-system-x86_64 \
 ```
 
 > 升级后已完成安装的 Windows 可能把磁盘或光驱重新识别一次，属正常现象。
+
+### ACPI 电池（可选）
+
+在 `kt600` 的启动参数中加上：
+
+```bash
+-device battery,charge=85,charging=on
+```
+
+客体会识别到标准 ACPI 电池（`PNP0C0A`）。Windows XP 可在「控制面板 →
+电源选项 → 电表」查看，Linux 可读取 `/sys/class/power_supply/BAT0/`。
+
+在 QEMU 监控台（HMP，例如启动时加 `-monitor stdio`）中可随时修改：
+
+```text
+change battery on
+change battery off
+change battery 75
+```
+
+`on` 开始充电，`off` 停止充电（低于 100% 时显示为放电），`75` 将剩余电量设为 75%。
+命令会通过 ACPI 通知客体。电量由监控台手动设定，不会随时间自动变化。
+默认值为 `charge=100`、`charging=off`、`present=on`、`iobase=0xb00`。
+`present=off` 表示电池槽为空；修改 `iobase` 时需选择空闲的 I/O 端口范围。
 
 ### Silicon Image SiI3114（可选，BIOS 启动 SATA 盘）
 

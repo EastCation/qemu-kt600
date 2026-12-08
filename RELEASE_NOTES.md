@@ -1,3 +1,26 @@
+MoeRain C-KT600L × QEMU `kt600` v0.4.9
+========================================
+
+修复 / 更新（v0.4.9）
+----------------------
+
+- **新增可选 ACPI 电池**：用 `-device battery,charge=85,charging=on` 启动，
+  客体会枚举到标准 ACPI 控制方法电池（`PNP0C0A`）。
+- 在 QEMU 监控台可用 `change battery on` / `off` 切换充电，
+  用 `change battery 75` 设置剩余电量。VIA PM 通过 GPE0 和 SCI 通知客体刷新状态。
+- Windows XP SP3 与 Alpine Linux 3.20 已实测识别电池，并实时跟随监控台的电量与充电状态更新。
+  `_BST` 显式读取寄存器，确保 XP 的内置电池驱动收到四个整数。
+- 默认不挂载电池。升级后，已有客体系统可能因 FADT 中新增的 GPE0 描述重新枚举一次 ACPI 设备。
+
+发行文件
+--------
+
+- `kt600-runtime-win64.zip`：Windows 便携运行包，更新了 QEMU 程序与说明。
+- `qemu-kt600.patch`：适用于 QEMU **v11.2.0-rc3**（`f210851c08`）。
+- `qemu-voodoo3.patch`、`seaawardbios-kt600.patch`、`bios.bin`、
+  `edk2-kt600-ia32.patch`、`OVMF-IA32.fd` 与 v0.4.8 相同。
+- `SHA256SUMS.txt`：发行文件的 SHA-256 校验值。
+
 MoeRain C-KT600L × QEMU `kt600` v0.4.8
 ========================================
 
