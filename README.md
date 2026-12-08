@@ -23,6 +23,7 @@
 | USB 2.0（3×UHCI + 1×EHCI） | ✅ 4 个总线，设备枚举正常 |
 | AC'97 音频 | ✅ VIA WDM 驱动可安装、编解码器有实际寄存器活动（默认 `-audio sdl`） |
 | CD-DA 音频 CD（CUE/BIN、MDS/MDF） | ✅ 数据轨道可读；Windows Me 中 WMP7 数字播放、暂停/继续/停止已实测 |
+| 磁盘 / 光驱型号 | ✅ 默认报告真实 PATA/SATA/SCSI 型号与序列号，可用 `model=` 等覆盖 |
 | 串口 ×2 / 并口 / 软驱 | ✅ 已验证 |
 | 拨号调制解调器（`hayes-modem`，内置 Slirp） | ✅ Windows 2000 拨 `0` 成功；Linux `pppd` 已验证 |
 | MPU-401 MIDI（`mpu401`，宿主 WinMM 输出） | ✅ 复位 / UART / running status / SysEx 已测，MIDI 消息已送达宿主设备 |
@@ -39,9 +40,11 @@
 - **SATA**：VT6420 `1106:3149`（`sata_via`）
 - **SATA（可选）**：Silicon Image SiI3114 `1095:3114`（4 口，总线
   `sata2.0`–`sata2.3`；BIOS 启动需用 `romfile=` 提供卡的 option ROM）
+- **硬盘**：PATA 默认 `ST380011A`，SATA 默认 `WDC WD5000AAKX-00ERMA0`；
+  均可用 `model=` / `serial=` / `ver=` 覆盖
 - **USB**：3× UHCI `1106:3038` + 1× EHCI `1106:3104`（EHCI 6 端口，UHCI 为其 companion）
 - **音频**：VT8237 AC'97 `1106:3059` + MC'97 `1106:3068`
-- **光驱**：IDE 从盘（`ide.1`），支持数据 CD、CUE/BIN 与 MDS/MDF 音频 CD
+- **光驱**：IDE 从盘（`ide.1`），默认报告 `BENQ DVDROM DD185G`（固件 `GB33`），支持数据 CD、CUE/BIN 与 MDS/MDF 音频 CD
 - **网卡**：Realtek RTL8139（默认）
 - **调制解调器**：可选 Hayes 兼容 `hayes-modem`，接在 COM1–COM4 之一（默认 COM2），
   内置 AT 命令 + PPP + 独立 Slirp（`10.0.3.0/24`）
@@ -176,6 +179,30 @@ qemu-system-x86_64 \
   -drive if=none,id=sata0,format=raw,file=sata.img \
   -device ide-hd,drive=sata0,bus=sata.0
 ```
+
+### 磁盘与光驱的默认型号
+
+不指定 `model=` / `serial=` / `ver=` 时，`kt600` 会按真实硬件报告型号，
+方便老系统与驱动识别：
+
+| 位置 | model | 固件版本 | 序列号 |
+|------|-------|----------|--------|
+| PATA（`ide.0` / `ide.1`） | `ST380011A` | `3.06` | `5JVxxxxx` |
+| SATA（`sata.*`、`sata2.*`、AHCI） | `WDC WD5000AAKX-00ERMA0` | `01.01A01` | `WD-WCC2Exxxxxxx` |
+| 光驱（`ide-cd`） | `BENQ DVDROM DD185G` | `GB33` | `BENQxxxxxxxx` |
+
+- ATAPI INQUIRY 按真实光驱拆成 vendor `BENQ` + product `DVDROM DD185G`，
+  不再固定返回 `QEMU`。
+- SCSI：`scsi-hd` 默认 `SEAGATE` / `ST336607LC`（固件 `0003`），
+  `scsi-cd` 默认 `BENQ` / `DVDROM DD185G`。
+- 显式指定仍然优先，例如：
+
+```bash
+-device ide-cd,drive=cd0,model="HL-DT-ST DVD-ROM GT30N",ver=1.00
+-device ide-hd,drive=hda,model="WDC WD400BB-00JHC0",serial="WMAM9xxxxxxx"
+```
+
+> 升级后已完成安装的 Windows 可能把磁盘或光驱重新识别一次，属正常现象。
 
 ### Silicon Image SiI3114（可选，BIOS 启动 SATA 盘）
 

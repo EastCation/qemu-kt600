@@ -1,3 +1,51 @@
+MoeRain C-KT600L × QEMU `kt600` v0.4.8
+========================================
+
+Reports real hardware identities for emulated IDE/SATA disks and CD-ROMs
+instead of the generic QEMU names.
+
+修复 / 更新（v0.4.8）
+----------------------
+
+- **磁盘与光驱默认报告真实硬件型号**，不再是 `QEMU HARDDISK` /
+  `QEMU DVD-ROM`：
+  - PATA 盘：`ST380011A`（Seagate 80 GB），固件 `3.06`，序列号
+    `5JVxxxxx`。
+  - SATA 盘（VT6420 `sata.*`、SiI3112/3114 `sata2.*`、AHCI）：
+    `WDC WD5000AAKX-00ERMA0`，固件 `01.01A01`，序列号
+    `WD-WCC2Exxxxxxx`。
+  - 光驱（`ide-cd`）：`BENQ DVDROM DD185G`，固件 `GB33`，序列号
+    `BENQxxxxxxxx`；ATAPI INQUIRY 现在把 model 拆成 vendor `BENQ`
+    与 product `DVDROM DD185G`，不再固定返回 `QEMU` / `QEMU DVD-ROM`。
+  - SCSI：`scsi-hd` 默认 `SEAGATE` / `ST336607LC`（固件 `0003`，
+    序列号 `3KSxxxxx`），`scsi-cd` 默认 `BENQ` / `DVDROM DD185G`。
+  - 新增 `IDEBus.is_sata`，由 VT6420、SiI3112、SiI3114 与 AHCI 置位，
+    用于区分 PATA 与 SATA 的默认型号。
+  - 显式 `model=` / `serial=` / `ver=`（SCSI 为 `vendor=` /
+    `product=` / `ver=` / `serial=`）仍然优先于默认值。
+- `qemu-kt600.patch` 更新：修改 `hw/ide/core.c`、`hw/ide/atapi.c`、
+  `hw/ide/ahci.c`、`hw/ide/sii3112.c`、`hw/ide/sii3114.c`、
+  `hw/ide/via.c`、`hw/scsi/scsi-disk.c`、`include/hw/ide/ide-bus.h`
+  与 `tests/qtest/ide-test.c`；其余文件与 v0.4.7 相同。
+- `kt600-runtime-win64.zip` 已更新（新的 QEMU 可执行文件与 README）。
+- `OVMF-IA32.fd`、`edk2-kt600-ia32.patch`、`qemu-voodoo3.patch`、
+  `seaawardbios-kt600.patch`、`bios.bin` 与 v0.4.7 相同。
+
+Assets
+------
+- `qemu-kt600.patch` - apply to QEMU **v11.2.0-rc3** (`f210851c08`).
+- `qemu-voodoo3.patch` - optional 3dfx Voodoo3/Banshee PCI device
+  (ported from 86Box, GPL-2.0-or-later). Adds `voodoo3` and `voodoo3-vga`.
+- `seaawardbios-kt600.patch` - apply to
+  [SeaAwardBIOS](https://github.com/EastCation/SeaAwardBIOS).
+- `edk2-kt600-ia32.patch` - apply to
+  [EastCation/moerain-ovmf](https://github.com/EastCation/moerain-ovmf)
+  (`moerain`, `55b2bd600e`) to build the 32-bit UEFI firmware.
+- `bios.bin` - prebuilt SeaAwardBIOS firmware (262144 bytes).
+- `OVMF-IA32.fd` - prebuilt 32-bit UEFI firmware (4 MB, with Voodoo3 GOP).
+- `kt600-runtime-win64.zip` - portable Windows runtime (~ 83 MB).
+- `SHA256SUMS.txt` - hashes of the assets above.
+
 MoeRain C-KT600L × QEMU `kt600` v0.4.7
 ========================================
 

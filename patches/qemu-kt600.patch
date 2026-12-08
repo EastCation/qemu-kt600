@@ -4480,8 +4480,20 @@ index b55507b836..9cdb34c77f 100644
  config IDE_CF
      bool
      default y if IDE_BUS
+diff --git a/hw/ide/ahci.c b/hw/ide/ahci.c
+index 86f6297dc9..b45bbfb832 100644
+--- a/hw/ide/ahci.c
++++ b/hw/ide/ahci.c
+@@ -1646,6 +1646,7 @@ void ahci_realize(AHCIState *s, DeviceState *qdev, AddressSpace *as)
+         AHCIDevice *ad = &s->dev[i];
+ 
+         ide_bus_init(&ad->port, sizeof(ad->port), qdev, i, 1);
++        ad->port.is_sata = true;
+         ide_bus_init_output_irq(&ad->port, irqs[i]);
+ 
+         ad->hba = s;
 diff --git a/hw/ide/atapi.c b/hw/ide/atapi.c
-index aec20f968d..9d694b61d3 100644
+index aec20f968d..c207c388d6 100644
 --- a/hw/ide/atapi.c
 +++ b/hw/ide/atapi.c
 @@ -25,9 +25,14 @@
@@ -4733,7 +4745,27 @@ index aec20f968d..9d694b61d3 100644
  
  eot:
      if (ret < 0) {
-@@ -965,6 +1015,434 @@ static void cmd_prevent_allow_medium_removal(IDEState *s, uint8_t* buf)
+@@ -786,8 +836,17 @@ static void cmd_inquiry(IDEState *s, uint8_t *buf)
+         buf[5] = 0;    /* reserved */
+         buf[6] = 0;    /* reserved */
+         buf[7] = 0;    /* reserved */
+-        padstr8(buf + 8, 8, "QEMU");
+-        padstr8(buf + 16, 16, "QEMU DVD-ROM");
++        {
++            /*
++             * Split the configured model into the eight-byte SCSI vendor
++             * and sixteen-byte product fields, so that a model such as
++             * "BENQ DVDROM DD185G" is reported the way the real drive is.
++             */
++            g_auto(GStrv) model = g_strsplit(s->drive_model_str, " ", 2);
++
++            padstr8(buf + 8, 8, model[0]);
++            padstr8(buf + 16, 16, model[1] ? model[1] : "");
++        }
+         padstr8(buf + 32, 4, s->version);
+         idx = 36;
+     }
+@@ -965,6 +1024,434 @@ static void cmd_prevent_allow_medium_removal(IDEState *s, uint8_t* buf)
      ide_atapi_cmd_ok(s);
  }
  
@@ -5168,7 +5200,7 @@ index aec20f968d..9d694b61d3 100644
  static void cmd_read(IDEState *s, uint8_t* buf)
  {
      unsigned int nb_sectors, lba;
-@@ -993,7 +1471,11 @@ static void cmd_read(IDEState *s, uint8_t* buf)
+@@ -993,7 +1480,11 @@ static void cmd_read(IDEState *s, uint8_t* buf)
  
  static void cmd_read_cd(IDEState *s, uint8_t* buf)
  {
@@ -5180,7 +5212,7 @@ index aec20f968d..9d694b61d3 100644
  
      /* Total logical sectors of ATAPI_SECTOR_SIZE(=2048) bytes */
      uint64_t total_sectors = s->nb_sectors >> 2;
-@@ -1022,19 +1504,32 @@ static void cmd_read_cd(IDEState *s, uint8_t* buf)
+@@ -1022,19 +1513,32 @@ static void cmd_read_cd(IDEState *s, uint8_t* buf)
          return;
      }
  
@@ -5216,7 +5248,7 @@ index aec20f968d..9d694b61d3 100644
      }
  }
  
-@@ -1049,6 +1544,8 @@ static void cmd_seek(IDEState *s, uint8_t* buf)
+@@ -1049,6 +1553,8 @@ static void cmd_seek(IDEState *s, uint8_t* buf)
          return;
      }
  
@@ -5225,7 +5257,7 @@ index aec20f968d..9d694b61d3 100644
      ide_atapi_cmd_ok(s);
  }
  
-@@ -1096,37 +1593,72 @@ static void cmd_mechanism_status(IDEState *s, uint8_t* buf)
+@@ -1096,37 +1602,72 @@ static void cmd_mechanism_status(IDEState *s, uint8_t* buf)
      ide_atapi_cmd_reply(s, 8, max_len);
  }
  
@@ -5309,7 +5341,7 @@ index aec20f968d..9d694b61d3 100644
          break;
      default:
      error_cmd:
-@@ -1147,6 +1679,7 @@ static void cmd_read_cdvd_capacity(IDEState *s, uint8_t* buf)
+@@ -1147,6 +1688,7 @@ static void cmd_read_cdvd_capacity(IDEState *s, uint8_t* buf)
  
  static void cmd_read_disc_information(IDEState *s, uint8_t* buf)
  {
@@ -5317,7 +5349,7 @@ index aec20f968d..9d694b61d3 100644
      uint8_t type = buf[1] & 7;
      uint32_t max_len = lduw_be_p(buf + 7);
  
-@@ -1160,12 +1693,30 @@ static void cmd_read_disc_information(IDEState *s, uint8_t* buf)
+@@ -1160,12 +1702,30 @@ static void cmd_read_disc_information(IDEState *s, uint8_t* buf)
      memset(buf, 0, 34);
      buf[1] = 32;
      buf[2] = 0xe; /* last session complete, disc finalized */
@@ -5353,7 +5385,7 @@ index aec20f968d..9d694b61d3 100644
      /* 9-10-11: most significant byte corresponding bytes 4-5-6 */
      /* 12-23: not meaningful for CD-ROM or DVD-ROM */
      /* 24-31: disc bar code */
-@@ -1277,11 +1828,18 @@ static const struct AtapiCmd {
+@@ -1277,11 +1837,18 @@ static const struct AtapiCmd {
      [ 0x25 ] = { cmd_read_cdvd_capacity,            CHECK_READY },
      [ 0x28 ] = { cmd_read, /* (10) */               CHECK_READY },
      [ 0x2b ] = { cmd_seek,                          CHECK_READY | NONDATA },
@@ -5372,7 +5404,7 @@ index aec20f968d..9d694b61d3 100644
      [ 0xa8 ] = { cmd_read, /* (12) */               CHECK_READY },
      [ 0xad ] = { cmd_read_dvd_structure,            CHECK_READY },
      [ 0xbb ] = { cmd_set_speed,                     NONDATA },
-@@ -1296,6 +1854,7 @@ void ide_atapi_cmd(IDEState *s)
+@@ -1296,6 +1863,7 @@ void ide_atapi_cmd(IDEState *s)
      const struct AtapiCmd *cmd = &atapi_cmd_table[s->io_buffer[0]];
  
      trace_ide_atapi_cmd(s, s->io_buffer[0]);
@@ -5837,7 +5869,7 @@ index 0000000000..5473241ca8
 +    return cdda_read_raw(bs, lba, buf, audio);
 +}
 diff --git a/hw/ide/core.c b/hw/ide/core.c
-index 06e6bb6067..ce6d560872 100644
+index 06e6bb6067..8b66013e8d 100644
 --- a/hw/ide/core.c
 +++ b/hw/ide/core.c
 @@ -1210,6 +1210,7 @@ static void ide_cd_change_cb(void *opaque, bool load, Error **errp)
@@ -5870,6 +5902,80 @@ index 06e6bb6067..ce6d560872 100644
  
      blk_get_geometry(s->blk, &nb_sectors);
      s->win2k_install_hack = dev->win2k_install_hack;
+@@ -2664,33 +2673,57 @@ int ide_init_drive(IDEState *s, IDEDevice *dev, IDEDriveKind kind, Error **errp)
+         }
+         blk_set_dev_ops(s->blk, &ide_hd_block_ops, s);
+     }
+-    if (dev->serial) {
+-        pstrcpy(s->drive_serial_str, sizeof(s->drive_serial_str), dev->serial);
+-    } else {
+-        snprintf(s->drive_serial_str, sizeof(s->drive_serial_str),
+-                 "QM%05d", s->drive_serial);
++    /*
++     * Default to the identity of real drives rather than QEMU's synthetic
++     * names.  The bus tells PATA and SATA ports apart, so a SATA disk is
++     * reported as a SATA model and a PATA disk as a PATA one.
++     */
++    if (!dev->serial) {
++        switch (kind) {
++        case IDE_CD:
++            dev->serial = g_strdup_printf("BENQ%08d", s->drive_serial);
++            break;
++        case IDE_CFATA:
++            dev->serial = g_strdup_printf("QM%05d", s->drive_serial);
++            break;
++        default:
++            dev->serial = s->bus->is_sata
++                ? g_strdup_printf("WD-WCC2E%07d", s->drive_serial)
++                : g_strdup_printf("5JV%05d", s->drive_serial);
++            break;
++        }
+     }
+-    if (dev->model) {
+-        pstrcpy(s->drive_model_str, sizeof(s->drive_model_str), dev->model);
+-    } else {
++    if (!dev->model) {
+         switch (kind) {
+         case IDE_CD:
+-            strcpy(s->drive_model_str, "QEMU DVD-ROM");
++            dev->model = g_strdup("BENQ DVDROM DD185G");
+             break;
+         case IDE_CFATA:
+-            strcpy(s->drive_model_str, "QEMU MICRODRIVE");
++            dev->model = g_strdup("QEMU MICRODRIVE");
+             break;
+         default:
+-            strcpy(s->drive_model_str, "QEMU HARDDISK");
++            dev->model = g_strdup(s->bus->is_sata
++                                  ? "WDC WD5000AAKX-00ERMA0"
++                                  : "ST380011A");
+             break;
+         }
+     }
+-
+-    if (dev->version) {
+-        pstrcpy(s->version, sizeof(s->version), dev->version);
+-    } else {
+-        pstrcpy(s->version, sizeof(s->version), QEMU_HW_VERSION);
++    if (!dev->version) {
++        switch (kind) {
++        case IDE_CD:
++            dev->version = g_strdup("GB33");
++            break;
++        case IDE_CFATA:
++            dev->version = g_strdup(QEMU_HW_VERSION);
++            break;
++        default:
++            dev->version = g_strdup(s->bus->is_sata ? "01.01A01" : "3.06");
++            break;
++        }
+     }
++    pstrcpy(s->drive_serial_str, sizeof(s->drive_serial_str), dev->serial);
++    pstrcpy(s->drive_model_str, sizeof(s->drive_model_str), dev->model);
++    pstrcpy(s->version, sizeof(s->version), dev->version);
+ 
+     ide_reset(s, IDE_RESET_HARDWARE);
+     blk_iostatus_enable(s->blk);
 diff --git a/hw/ide/ide-dev.c b/hw/ide/ide-dev.c
 index 3e9ca6e340..3ef7de0d3d 100644
 --- a/hw/ide/ide-dev.c
@@ -5943,12 +6049,24 @@ index be82ee8974..1fb0232c7a 100644
 +system_ss.add(when: 'CONFIG_IDE_SII3114', if_true: files('sii3114.c'))
  system_ss.add(when: 'CONFIG_IDE_VIA', if_true: files('via.c'))
  system_ss.add(when: 'CONFIG_PC87560', if_true: files('pc87560-ide.c'))
+diff --git a/hw/ide/sii3112.c b/hw/ide/sii3112.c
+index 03313eb271..36a390a6ba 100644
+--- a/hw/ide/sii3112.c
++++ b/hw/ide/sii3112.c
+@@ -283,6 +283,7 @@ static void sii3112_pci_realize(PCIDevice *dev, Error **errp)
+     qdev_init_gpio_in(ds, sii3112_set_irq, 2);
+     for (i = 0; i < 2; i++) {
+         ide_bus_init(&s->bus[i], sizeof(s->bus[i]), ds, i, 1);
++        s->bus[i].is_sata = true;
+         ide_bus_init_output_irq(&s->bus[i], qdev_get_gpio_in(ds, i));
+ 
+         bmdma_init(&s->bus[i], &s->bmdma[i], s);
 diff --git a/hw/ide/sii3114.c b/hw/ide/sii3114.c
 new file mode 100644
-index 0000000000..491d93ea8c
+index 0000000000..3c0c2602b0
 --- /dev/null
 +++ b/hw/ide/sii3114.c
-@@ -0,0 +1,674 @@
+@@ -0,0 +1,675 @@
 +/*
 + * QEMU SiI3114 PCI to 4-port Serial ATA controller emulation.
 + *
@@ -6584,6 +6702,7 @@ index 0000000000..491d93ea8c
 +        BMDMAState *bm = sii3114_bmdma(s, i);
 +
 +        ide_bus_init(bus, sizeof(*bus), ds, i, 1);
++        bus->is_sata = true;
 +        ide_bus_init_output_irq(bus, qdev_get_gpio_in(ds, i));
 +        bmdma_init(bus, bm, &s->parent_obj);
 +        ide_bus_register_restart_cb(bus);
@@ -6636,10 +6755,10 @@ index dc34b09c61..a4cf3667cc 100644
 +via_sata_scr_read(unsigned port, unsigned reg, uint64_t val) "SATA SCR port %u reg %u -> 0x%"PRIx64
 +via_sata_scr_write(unsigned port, unsigned reg, uint64_t val) "SATA SCR port %u reg %u <- 0x%"PRIx64
 diff --git a/hw/ide/via.c b/hw/ide/via.c
-index 6c0610ff41..546fe2a508 100644
+index 6c0610ff41..36e0f5865e 100644
 --- a/hw/ide/via.c
 +++ b/hw/ide/via.c
-@@ -272,9 +272,244 @@ static const TypeInfo via_ide_info = {
+@@ -272,9 +272,245 @@ static const TypeInfo via_ide_info = {
      .class_init    = via_ide_class_init,
  };
  
@@ -6827,6 +6946,7 @@ index 6c0610ff41..546fe2a508 100644
 +
 +    for (i = 0; i < ARRAY_SIZE(d->bus); i++) {
 +        ide_bus_init(&d->bus[i], sizeof(d->bus[i]), ds, i, 1);
++        d->bus[i].is_sata = true;
 +        /*
 +         * Both ports share the single PCI INTx line, so OR their levels
 +         * together instead of letting each bus drive the line directly.
@@ -7470,6 +7590,58 @@ index 44d059907f..1023d838b5 100644
      type_register_static(&i440fx_pcihost_info);
  }
  
+diff --git a/hw/scsi/scsi-disk.c b/hw/scsi/scsi-disk.c
+index ce43ddf6c0..f4adad8381 100644
+--- a/hw/scsi/scsi-disk.c
++++ b/hw/scsi/scsi-disk.c
+@@ -126,6 +126,9 @@ struct SCSIDiskState {
+     NotifierWithReturn migration_notifier;
+ };
+ 
++/* Serial numbers handed out to emulated disks that do not have one. */
++static unsigned scsi_disk_serial;
++
+ static void scsi_free_request(SCSIRequest *req)
+ {
+     SCSIDiskReq *r = DO_UPCAST(SCSIDiskReq, req, req);
+@@ -2643,8 +2646,17 @@ static void scsi_hd_realize(SCSIDevice *dev, Error **errp)
+     }
+     s->qdev.blocksize = s->qdev.conf.logical_block_size;
+     s->qdev.type = TYPE_DISK;
++    if (!s->vendor) {
++        s->vendor = g_strdup("SEAGATE");
++    }
++    if (!s->version) {
++        s->version = g_strdup("0003");
++    }
++    if (!s->serial) {
++        s->serial = g_strdup_printf("3KS%05u", ++scsi_disk_serial);
++    }
+     if (!s->product) {
+-        s->product = g_strdup("QEMU HARDDISK");
++        s->product = g_strdup("ST336607LC");
+     }
+     scsi_realize(&s->qdev, errp);
+ }
+@@ -2670,8 +2682,17 @@ static void scsi_cd_realize(SCSIDevice *dev, Error **errp)
+     s->qdev.blocksize = blocksize;
+     s->qdev.type = TYPE_ROM;
+     s->features |= 1 << SCSI_DISK_F_REMOVABLE;
++    if (!s->vendor) {
++        s->vendor = g_strdup("BENQ");
++    }
++    if (!s->version) {
++        s->version = g_strdup("GB33");
++    }
++    if (!s->serial) {
++        s->serial = g_strdup_printf("BENQ%08u", ++scsi_disk_serial);
++    }
+     if (!s->product) {
+-        s->product = g_strdup("QEMU CD-ROM");
++        s->product = g_strdup("DVDROM DD185G");
+     }
+     scsi_realize(&s->qdev, errp);
+ }
 diff --git a/hw/usb/hcd-ehci-pci.c b/hw/usb/hcd-ehci-pci.c
 index fd35d25340..42e79918d2 100644
 --- a/hw/usb/hcd-ehci-pci.c
@@ -7620,6 +7792,18 @@ index 0000000000..3ffbe8a94c
 +int cdda_read_raw(BlockDriverState *bs, int64_t lba, uint8_t *buf, bool *audio);
 +
 +#endif /* BLOCK_CDDA_H */
+diff --git a/include/hw/ide/ide-bus.h b/include/hw/ide/ide-bus.h
+index 121b455fcd..713f6f79e0 100644
+--- a/include/hw/ide/ide-bus.h
++++ b/include/hw/ide/ide-bus.h
+@@ -14,6 +14,7 @@ struct IDEBus {
+ 
+     int bus_id;
+     int max_units;
++    bool is_sata; /* controller exposes this bus as a SATA port */
+     IDEDMA *dma;
+     uint8_t unit;
+     uint8_t cmd;
 diff --git a/include/hw/ide/ide-dev.h b/include/hw/ide/ide-dev.h
 index c6fd8d7eb1..aec07c800a 100644
 --- a/include/hw/ide/ide-dev.h
@@ -7784,10 +7968,22 @@ index 40974bee26..0d0008fc38 100644
          .name = "n270",
          .level = 10,
 diff --git a/tests/qtest/ide-test.c b/tests/qtest/ide-test.c
-index cf109b0799..8a3fce1082 100644
+index cf109b0799..96808cee02 100644
 --- a/tests/qtest/ide-test.c
 +++ b/tests/qtest/ide-test.c
-@@ -1882,6 +1882,697 @@ static void test_cdrom_dma_raw(void)
+@@ -744,6 +744,11 @@ static void test_identify(void)
+     ret = memcmp(&buf[23], "version ", 8);
+     g_assert(ret == 0);
+ 
++    /* The default model name is that of a real PATA disk */
++    string_cpu_to_be16(&buf[27], 40);
++    ret = memcmp(&buf[27], "ST380011A", 9);
++    g_assert(ret == 0);
++
+     /* Write cache enabled bit */
+     assert_bit_set(buf[85], 0x20);
+ 
+@@ -1882,6 +1887,756 @@ static void test_cdrom_dma_raw(void)
      cdrom_read_impl(4, CDROM_DMA | CDROM_RAW);
  }
  
@@ -8050,6 +8246,22 @@ index cf109b0799..8a3fce1082 100644
 +    return cdda_test_start_common(dev, bmdma_bar, ide_bar, 0);
 +}
 +
++/* Start a CD-ROM whose device properties are given by @devopts. */
++static QTestState *cdda_test_start_custom(QPCIDevice **dev, QPCIBar *bmdma_bar,
++                                          QPCIBar *ide_bar, const char *devopts)
++{
++    QTestState *qts;
++
++    cdda_make_image();
++    qts = ide_test_start(
++        "-audiodev none,id=noaudio "
++        "-drive if=none,file=%s,format=cdda,id=sr0,index=0 "
++        "-device ide-cd,drive=sr0,bus=ide.0,%s", cdda_cue_path, devopts);
++    *dev = get_pci_device(qts, bmdma_bar, ide_bar);
++    qtest_irq_intercept_in(qts, "ioapic");
++    return qts;
++}
++
 +static void cdda_test_stop(QTestState *qts, QPCIDevice *dev)
 +{
 +    free_pci_device(dev);
@@ -8134,6 +8346,49 @@ index cf109b0799..8a3fce1082 100644
 +    g_assert_cmpint(buf[56], ==, 0);        /* 00:07:00 */
 +    g_assert_cmpint(buf[57], ==, 7);
 +    g_assert_cmpint(buf[58], ==, 0);
++
++    cdda_test_stop(qts, dev);
++}
++
++/* The ATAPI INQUIRY response must describe a real DVD-ROM drive. */
++static void test_cdda_inquiry(void)
++{
++    QTestState *qts;
++    QPCIDevice *dev;
++    QPCIBar bmdma_bar, ide_bar;
++    uint8_t inquiry[12] = { 0x12, 0, 0, 0, 36, 0, 0, 0, 0, 0, 0, 0 };
++    uint8_t buf[36];
++
++    qts = cdda_test_start(&dev, &bmdma_bar, &ide_bar);
++
++    memset(buf, 0, sizeof(buf));
++    atapi_cmd(qts, dev, ide_bar, inquiry, buf, sizeof(buf));
++    g_assert_cmpint(buf[0], ==, 0x05);      /* CD-ROM */
++    g_assert_cmpint(buf[1], ==, 0x80);      /* removable */
++    g_assert_cmpint(memcmp(buf + 8, "BENQ    ", 8), ==, 0);
++    g_assert_cmpint(memcmp(buf + 16, "DVDROM DD185G   ", 16), ==, 0);
++    g_assert_cmpint(memcmp(buf + 32, "GB33", 4), ==, 0);
++
++    cdda_test_stop(qts, dev);
++}
++
++/* An explicit model/ver must override the defaults in INQUIRY. */
++static void test_cdda_inquiry_model(void)
++{
++    QTestState *qts;
++    QPCIDevice *dev;
++    QPCIBar bmdma_bar, ide_bar;
++    uint8_t inquiry[12] = { 0x12, 0, 0, 0, 36, 0, 0, 0, 0, 0, 0, 0 };
++    uint8_t buf[36];
++
++    qts = cdda_test_start_custom(&dev, &bmdma_bar, &ide_bar,
++                                 "model=\"HL-DT-ST DVD-ROM GT30N\",ver=1.00");
++
++    memset(buf, 0, sizeof(buf));
++    atapi_cmd(qts, dev, ide_bar, inquiry, buf, sizeof(buf));
++    g_assert_cmpint(memcmp(buf + 8, "HL-DT-ST", 8), ==, 0);
++    g_assert_cmpint(memcmp(buf + 16, "DVD-ROM GT30N   ", 16), ==, 0);
++    g_assert_cmpint(memcmp(buf + 32, "1.00", 4), ==, 0);
 +
 +    cdda_test_stop(qts, dev);
 +}
@@ -8485,11 +8740,13 @@ index cf109b0799..8a3fce1082 100644
  int main(int argc, char **argv)
  {
      const char *base;
-@@ -1958,6 +2649,15 @@ int main(int argc, char **argv)
+@@ -1958,6 +2713,17 @@ int main(int argc, char **argv)
      qtest_add_func("/ide/cdrom/pio_raw", test_cdrom_pio_raw);
      qtest_add_func("/ide/cdrom/dma_raw", test_cdrom_dma_raw);
  
 +    qtest_add_func("/ide/cdda/toc", test_cdda_toc);
++    qtest_add_func("/ide/cdda/inquiry", test_cdda_inquiry);
++    qtest_add_func("/ide/cdda/inquiry_model", test_cdda_inquiry_model);
 +    qtest_add_func("/ide/cdda/disc_information", test_cdda_disc_information);
 +    qtest_add_func("/ide/cdda/subchannel", test_cdda_subchannel);
 +    qtest_add_func("/ide/cdda/playback", test_cdda_playback);
