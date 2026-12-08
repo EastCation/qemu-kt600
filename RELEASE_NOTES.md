@@ -43,7 +43,7 @@ Assets
   (`moerain`, `55b2bd600e`) to build the 32-bit UEFI firmware.
 - `bios.bin` - prebuilt SeaAwardBIOS firmware (262144 bytes).
 - `OVMF-IA32.fd` - prebuilt 32-bit UEFI firmware (4 MB, with Voodoo3 GOP).
-- `kt600-runtime-win64.zip` - portable Windows runtime (~ 83 MB).
+- `kt600-runtime-win64.zip` - portable Windows runtime (~ 79 MB).
 - `SHA256SUMS.txt` - hashes of the assets above.
 
 MoeRain C-KT600L × QEMU `kt600` v0.4.7
