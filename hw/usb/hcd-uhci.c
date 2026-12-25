@@ -37,6 +37,7 @@
 #include "qemu/timer.h"
 #include "qemu/iov.h"
 #include "system/dma.h"
+#include "hw/isa/vt82c686.h"
 #include "trace.h"
 #include "qemu/main-loop.h"
 #include "qemu/module.h"
@@ -1370,6 +1371,28 @@ static UHCIInfo uhci_info[] = {
         .vendor_id = PCI_VENDOR_ID_INTEL,
         .device_id = PCI_DEVICE_ID_INTEL_82801I_UHCI6,
         .revision  = 0x03,
+        .irq_pin   = 2,
+        .unplug    = false,
+    },{
+        /* VT8237 USB 1.1 controllers, 00:10.0 .. 00:10.2 */
+        .name      = TYPE_VT8237_USB_UHCI(0),
+        .vendor_id = PCI_VENDOR_ID_VIA,
+        .device_id = PCI_DEVICE_ID_VIA_UHCI,
+        .revision  = 0x81,
+        .irq_pin   = 0,
+        .unplug    = false,
+    },{
+        .name      = TYPE_VT8237_USB_UHCI(1),
+        .vendor_id = PCI_VENDOR_ID_VIA,
+        .device_id = PCI_DEVICE_ID_VIA_UHCI,
+        .revision  = 0x81,
+        .irq_pin   = 1,
+        .unplug    = false,
+    },{
+        .name      = TYPE_VT8237_USB_UHCI(2),
+        .vendor_id = PCI_VENDOR_ID_VIA,
+        .device_id = PCI_DEVICE_ID_VIA_UHCI,
+        .revision  = 0x81,
         .irq_pin   = 2,
         .unplug    = false,
     }

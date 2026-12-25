@@ -296,6 +296,7 @@
 #define ASC_SAVING_PARAMETERS_NOT_SUPPORTED  0x39
 #define ASC_DATA_PHASE_ERROR                 0x4b
 #define ASC_MEDIA_REMOVAL_PREVENTED          0x53
+#define ASC_ILLEGAL_MODE_FOR_THIS_TRACK      0x64
 
 #define CFA_NO_ERROR            0x00
 #define CFA_MISC_ERROR          0x09
@@ -411,6 +412,28 @@ void ide_atapi_cmd_ok(IDEState *s);
 void ide_atapi_cmd_error(IDEState *s, int sense_key, int asc);
 void ide_atapi_dma_restart(IDEState *s);
 void ide_atapi_io_error(IDEState *s, int ret);
+
+/* CD-DA playback support (hw/ide/cdda.c) */
+typedef struct IDECDDAStatus {
+    int state;          /* 0 stopped, 1 playing, 2 paused */
+    int64_t lba;        /* current playback position */
+    int track;          /* sub-channel track number */
+    int index;          /* sub-channel index number */
+    int64_t track_start;/* first LBA of @track */
+    uint8_t adr_ctl;    /* sub-channel ADR/CTL byte of @track */
+    bool audio;         /* current position is on an audio track */
+    bool has_audio;     /* disc contains at least one audio track */
+} IDECDDAStatus;
+
+void ide_cdda_init(IDEState *s);
+void ide_cdda_reset(IDEState *s);
+void ide_cdda_stop(IDEState *s);
+void ide_cdda_pause(IDEState *s, bool resume);
+bool ide_cdda_play(IDEState *s, int64_t start_lba, int64_t end_lba);
+void ide_cdda_seek(IDEState *s, int64_t lba);
+void ide_cdda_status(IDEState *s, IDECDDAStatus *st);
+int ide_cdda_read_raw(IDEState *s, int64_t lba, uint8_t *buf, bool *audio);
+BlockDriverState *ide_cdda_node(IDEState *s);
 
 void ide_ioport_write(void *opaque, uint32_t addr, uint32_t val);
 uint32_t ide_ioport_read(void *opaque, uint32_t addr1);

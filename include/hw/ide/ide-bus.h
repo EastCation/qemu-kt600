@@ -14,6 +14,7 @@ struct IDEBus {
 
     int bus_id;
     int max_units;
+    bool is_sata; /* controller exposes this bus as a SATA port */
     IDEDMA *dma;
     uint8_t unit;
     uint8_t cmd;

@@ -18,6 +18,7 @@
 #include "qemu/osdep.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/usb/hcd-ehci.h"
+#include "hw/isa/vt82c686.h"
 #include "migration/vmstate.h"
 #include "qemu/module.h"
 #include "qemu/range.h"
@@ -210,6 +211,13 @@ static struct EHCIPCIInfo ehci_pci_info[] = {
         .vendor_id = PCI_VENDOR_ID_INTEL,
         .device_id = PCI_DEVICE_ID_INTEL_82801I_EHCI2,
         .revision  = 0x03,
+        .companion = true,
+    },{
+        /* VT8237 USB 2.0 controller, 00:10.3 */
+        .name      = TYPE_VT8237_EHCI,
+        .vendor_id = PCI_VENDOR_ID_VIA,
+        .device_id = PCI_DEVICE_ID_VIA_EHCI,
+        .revision  = 0x86,
         .companion = true,
     }
 };

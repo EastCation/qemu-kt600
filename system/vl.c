@@ -227,6 +227,8 @@ static const struct {
     { .driver = "qxl-vga",              .flag = &default_vga       },
     { .driver = "virtio-vga",           .flag = &default_vga       },
     { .driver = "ati-vga",              .flag = &default_vga       },
+    { .driver = "rv350-vga",            .flag = &default_vga       },
+    { .driver = "voodoo3-vga",          .flag = &default_vga       },
     { .driver = "vhost-user-vga",       .flag = &default_vga       },
     { .driver = "virtio-vga-gl",        .flag = &default_vga       },
     { .driver = "virtio-vga-rutabaga",  .flag = &default_vga       },
@@ -1510,6 +1512,11 @@ static bool parallel_parse(const char *devname, Error **errp)
     }
     index++;
     return true;
+}
+
+bool qemu_parallel_is_default(void)
+{
+    return default_parallel != 0;
 }
 
 static bool debugcon_parse(const char *devname, Error **errp)

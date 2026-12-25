@@ -79,6 +79,7 @@ Chardev *serial_hd(int i);
 #define MAX_PARALLEL_PORTS 3
 
 extern Chardev *parallel_hds[MAX_PARALLEL_PORTS];
+bool qemu_parallel_is_default(void);
 
 void add_boot_device_path(int32_t bootindex, DeviceState *dev,
                           const char *suffix);

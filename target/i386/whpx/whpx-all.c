@@ -28,6 +28,8 @@
 #include "hw/i386/x86.h"
 #include "hw/i386/apic_internal.h"
 #include "qemu/error-report.h"
+#include "qemu/log.h"
+#include "qemu/bswap.h"
 #include "qapi/error.h"
 #include "qapi/qapi-types-common.h"
 #include "qapi/qapi-type-infos-common.h"
@@ -1089,11 +1091,244 @@ static int emulate_msr_instruction(CPUState *cpu,
     return 0;
 }
 
+/* Local RV350 startup diagnostics, enabled only by an explicit environment. */
+static bool whpx_debug_read_phys(uint64_t pa, void *buf, size_t size)
+{
+    hwaddr len = size;
+    hwaddr offset;
+    MemoryRegion *mr;
+
+    mr = address_space_translate(&address_space_memory, pa, &offset,
+                                 &len, false, MEMTXATTRS_UNSPECIFIED);
+    return memory_region_is_ram(mr) && len >= size &&
+        address_space_read(&address_space_memory, pa,
+                           MEMTXATTRS_UNSPECIFIED, buf, size) == MEMTX_OK;
+}
+
+static bool whpx_debug_translate32(CPUState *cpu, uint64_t va, uint64_t *pa)
+{
+    static const WHV_REGISTER_NAME names[] = {
+        WHvX64RegisterCr0, WHvX64RegisterCr3, WHvX64RegisterCr4,
+        WHvX64RegisterEfer,
+    };
+    WHV_REGISTER_VALUE regs[ARRAY_SIZE(names)];
+    uint64_t entry;
+    uint32_t entry32;
+    uint64_t table;
+    HRESULT hr;
+
+    hr = whp_dispatch.WHvGetVirtualProcessorRegisters(whpx_global.partition,
+            cpu->cpu_index, names, ARRAY_SIZE(names), regs);
+    if (FAILED(hr) || va > UINT32_MAX || (regs[3].Reg64 & (1 << 10))) {
+        return false;
+    }
+    if (!(regs[0].Reg64 & (1ULL << 31))) {
+        *pa = va;
+        return true;
+    }
+    if (regs[2].Reg64 & (1 << 5)) {
+        table = regs[1].Reg64 & ~31ULL;
+        if (!whpx_debug_read_phys(table + ((va >> 30) & 3) * 8,
+                                  &entry, sizeof(entry)) ||
+            !(le64_to_cpu(entry) & 1)) {
+            return false;
+        }
+        table = le64_to_cpu(entry) & 0x000ffffffffff000ULL;
+        if (!whpx_debug_read_phys(table + ((va >> 21) & 511) * 8,
+                                  &entry, sizeof(entry)) ||
+            !(le64_to_cpu(entry) & 1)) {
+            return false;
+        }
+        entry = le64_to_cpu(entry);
+        if (entry & (1 << 7)) {
+            *pa = (entry & 0x000fffffffe00000ULL) | (va & 0x1fffff);
+            return true;
+        }
+        table = entry & 0x000ffffffffff000ULL;
+        if (!whpx_debug_read_phys(table + ((va >> 12) & 511) * 8,
+                                  &entry, sizeof(entry)) ||
+            !(le64_to_cpu(entry) & 1)) {
+            return false;
+        }
+        *pa = (le64_to_cpu(entry) & 0x000ffffffffff000ULL) | (va & 4095);
+        return true;
+    }
+    table = regs[1].Reg64 & ~4095ULL;
+    if (!whpx_debug_read_phys(table + ((va >> 22) & 1023) * 4,
+                              &entry32, sizeof(entry32)) ||
+        !(le32_to_cpu(entry32) & 1)) {
+        return false;
+    }
+    entry32 = le32_to_cpu(entry32);
+    if (entry32 & (1 << 7)) {
+        *pa = (entry32 & 0xffc00000U) | (va & 0x3fffff);
+        return true;
+    }
+    table = entry32 & ~4095U;
+    if (!whpx_debug_read_phys(table + ((va >> 12) & 1023) * 4,
+                              &entry32, sizeof(entry32)) ||
+        !(le32_to_cpu(entry32) & 1)) {
+        return false;
+    }
+    *pa = (le32_to_cpu(entry32) & ~4095U) | (va & 4095);
+    return true;
+}
+
+static bool whpx_debug_read_ram(CPUState *cpu, uint64_t va,
+                                uint8_t *buf, size_t size)
+{
+    while (size) {
+        WHV_TRANSLATE_GVA_RESULT result;
+        WHV_GUEST_PHYSICAL_ADDRESS pa;
+        HRESULT hr;
+        size_t chunk = MIN(size, 4096 - (va & 4095));
+
+        if (!whpx_debug_translate32(cpu, va, &pa)) {
+            hr = whp_dispatch.WHvTranslateGva(whpx_global.partition,
+                    cpu->cpu_index, va, WHvTranslateGvaFlagValidateRead,
+                    &result, &pa);
+            if (FAILED(hr) ||
+                result.ResultCode != WHvTranslateGvaResultSuccess) {
+                return false;
+            }
+        }
+        if (!whpx_debug_read_phys(pa, buf, chunk)) {
+            return false;
+        }
+        size -= chunk;
+        buf += chunk;
+        va += chunk;
+    }
+    return true;
+}
+
+static void whpx_debug_rv350_object(CPUState *cpu, const char *name,
+                                    uint64_t va, size_t size)
+{
+    uint8_t data[2048];
+    g_autoptr(GString) line = g_string_new(NULL);
+    size_t i;
+
+    if (size > sizeof(data) || va < 0x80000000 ||
+        va > UINT32_MAX - size || size % 4) {
+        return;
+    }
+    g_string_append_printf(line, "whpx-rv350-object: name=%s va=%08" PRIx64
+                           " bytes=%zu data=", name, va, size);
+    if (whpx_debug_read_ram(cpu, va, data, size)) {
+        for (i = 0; i < size; i += 4) {
+            g_string_append_printf(line, "%08x,", ldl_le_p(data + i));
+        }
+    } else {
+        g_string_append(line, "unavailable");
+    }
+    qemu_log_mask(LOG_UNIMP, "%s\n", line->str);
+}
+
+static void whpx_debug_rv350_mmio(CPUState *cpu,
+                                 WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
+{
+    static bool initialized;
+    static bool objects;
+    static bool objects_captured;
+    static uint64_t base;
+    static const WHV_REGISTER_NAME names[] = {
+        WHvX64RegisterRip, WHvX64RegisterRsp, WHvX64RegisterRbp,
+        WHvX64RegisterRax, WHvX64RegisterRbx, WHvX64RegisterRcx,
+        WHvX64RegisterRdx, WHvX64RegisterRsi, WHvX64RegisterRdi,
+        WHvX64RegisterCr3,
+    };
+    WHV_REGISTER_VALUE values[ARRAY_SIZE(names)];
+    uint8_t stack[512];
+    g_autoptr(GString) line = NULL;
+    HRESULT hr;
+    unsigned i;
+
+    if (!initialized) {
+        const char *setting = g_getenv("QEMU_WHPX_RV350_TRACE");
+
+        base = setting ? g_ascii_strtoull(setting, NULL, 0) : 0;
+        objects = g_strcmp0(g_getenv("QEMU_WHPX_RV350_OBJECTS"), "1") == 0;
+        initialized = true;
+    }
+    if (!base || exit_ctx->VpContext.Rip < 0x80000000 ||
+        exit_ctx->MemoryAccess.Gpa < base ||
+        exit_ctx->MemoryAccess.Gpa - base >= 0x10000 ||
+        !qemu_loglevel_mask(LOG_UNIMP)) {
+        return;
+    }
+    hr = whp_dispatch.WHvGetVirtualProcessorRegisters(whpx_global.partition,
+            cpu->cpu_index, names, ARRAY_SIZE(names), values);
+    if (FAILED(hr)) {
+        return;
+    }
+    line = g_string_new(NULL);
+    g_string_append_printf(line,
+            "whpx-rv350[%" PRId64 "ns]: gpa=%08" PRIx64
+            " exit-rip=%08" PRIx64,
+            qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+            (uint64_t)exit_ctx->MemoryAccess.Gpa,
+            (uint64_t)exit_ctx->VpContext.Rip);
+    for (i = 0; i < ARRAY_SIZE(names); i++) {
+        g_string_append_printf(line, " r%u=%08" PRIx64, i, values[i].Reg64);
+    }
+    if (whpx_debug_read_ram(cpu, values[1].Reg64, stack, sizeof(stack))) {
+        g_string_append(line, " stack=");
+        for (i = 0; i < sizeof(stack); i += 4) {
+            g_string_append_printf(line, "%08x,", ldl_le_p(stack + i));
+        }
+    } else {
+        g_string_append(line, " stack=unavailable");
+    }
+    qemu_log_mask(LOG_UNIMP, "%s\n", line->str);
+    if (objects && !objects_captured &&
+        exit_ctx->MemoryAccess.Gpa - base == 0xf8) {
+        uint8_t header[0x34];
+        uint64_t adapter = values[4].Reg64;
+        uint64_t interface = values[7].Reg64;
+        bool pointer_readable;
+
+        /* Register roles are specific to the locally extracted Vista driver. */
+        objects_captured = true;
+        whpx_debug_rv350_object(cpu, "ebx-head", adapter, 0x240);
+        whpx_debug_rv350_object(cpu, "ebx-flags", adapter + 0x40220, 0x100);
+        whpx_debug_rv350_object(cpu, "ebx-tail", adapter + 0x40420, 0xa8);
+        whpx_debug_rv350_object(cpu, "esi-interface", interface, 0x800);
+        if (adapter <= UINT32_MAX - 0x4042c &&
+            whpx_debug_read_ram(cpu, adapter + 0x40428, header, 4)) {
+            whpx_debug_rv350_object(cpu, "feature-bits",
+                                   (uint32_t)ldl_le_p(header), 0x40);
+        }
+        pointer_readable = adapter <= UINT32_MAX - 0x4049c &&
+            whpx_debug_read_ram(cpu, adapter + 0x40498, header, 4);
+        qemu_log_mask(LOG_UNIMP, "whpx-rv350-object-pointer: readable=%d"
+                      " adapter=%08" PRIx64 " value=%08x\n",
+                      pointer_readable, adapter,
+                      pointer_readable ? ldl_le_p(header) : 0);
+        if (pointer_readable) {
+            uint64_t option = (uint32_t)ldl_le_p(header);
+
+            whpx_debug_rv350_object(cpu, "options", option, sizeof(header));
+            if (option >= 0x80000000 && option <= UINT32_MAX - sizeof(header) &&
+                whpx_debug_read_ram(cpu, option, header, sizeof(header))) {
+                unsigned count = ldl_le_p(header + 0x14);
+
+                if (count <= 128) {
+                    whpx_debug_rv350_object(cpu, "option-values",
+                                           (uint32_t)ldl_le_p(header + 0x10),
+                                           count * 12);
+                }
+            }
+        }
+    }
+}
+
 static int whpx_handle_mmio(CPUState *cpu, WHV_RUN_VP_EXIT_CONTEXT *exit_ctx)
 {
     WHV_MEMORY_ACCESS_CONTEXT *ctx = &exit_ctx->MemoryAccess;
     int ret;
 
+    whpx_debug_rv350_mmio(cpu, exit_ctx);
     ret = emulate_instruction(cpu, ctx->InstructionBytes, ctx->InstructionByteCount);
     if (ret < 0) {
         error_report("failed to emulate mmio");

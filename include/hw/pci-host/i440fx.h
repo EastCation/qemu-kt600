@@ -34,4 +34,10 @@ struct PCII440FXState {
 
 #define TYPE_IGD_PASSTHROUGH_I440FX_PCI_DEVICE "igd-passthrough-i440FX"
 
+/*
+ * The KT600 north bridge is modelled as an i440FX compatible memory
+ * controller that reports the VIA PCI identity.  Local fork only.
+ */
+#define TYPE_KT600_PCI_HOST_BRIDGE "kt600-host"
+
 #endif

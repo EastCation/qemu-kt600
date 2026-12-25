@@ -29,6 +29,7 @@ pcspk_io_write(uint16_t addr, uint8_t val) "[0x%"PRIx16"] <- 0x%"PRIx8
 
 #via-ac97.c
 via_ac97_codec_write(uint8_t addr, uint16_t val) "0x%x <- 0x%x"
+via_ac97_cmd_exec(unsigned codec, unsigned reg, uint16_t data, unsigned read) "codec %u reg 0x%x data 0x%x read %u"
 via_ac97_sgd_fetch(uint32_t curr, uint32_t addr, char stop, char eol, char flag, uint32_t len) "curr=0x%x addr=0x%x %c%c%c len=%d"
 via_ac97_sgd_read(uint64_t addr, unsigned size, uint64_t val) "0x%"PRIx64" %d -> 0x%"PRIx64
 via_ac97_sgd_write(uint64_t addr, unsigned size, uint64_t val) "0x%"PRIx64" %d <- 0x%"PRIx64
@@ -61,3 +62,14 @@ virtio_snd_handle_event(void) "event queue callback called"
 virtio_snd_pcm_stream_flush(uint32_t stream) "flushing stream %"PRIu32
 virtio_snd_handle_tx_xfer(void) "tx queue callback called"
 virtio_snd_handle_rx_xfer(void) "rx queue callback called"
+
+# mpu401.c
+mpu401_io_read(uint32_t addr, uint32_t value) "read [0x%x] -> 0x%02x"
+mpu401_io_write(uint32_t addr, uint32_t value) "write [0x%x] <- 0x%02x"
+
+# midiout.c
+midiout_byte(uint32_t byte) "midi byte 0x%02x"
+midiout_short(uint32_t msg) "midi short message 0x%08x"
+midiout_error(int err, uint32_t msg) "winmm error %d (msg 0x%08x)"
+midiout_sysex(uint32_t len) "midi sysex, %u bytes"
+midiout_sysex_drop(uint32_t len) "dropping oversized midi sysex, %u bytes"

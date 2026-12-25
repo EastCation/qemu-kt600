@@ -3824,6 +3824,26 @@ static const X86CPUDefinition builtin_x86_defs[] = {
         .model_id = "QEMU Virtual CPU version " QEMU_HW_VERSION,
     },
     {
+        /*
+         * Socket A Athlon XP (Barton core), as fitted to the KT600
+         * boards.  Family 6 model 10 is the Barton CPUID signature.
+         */
+        .name = "athlon-xp",
+        .level = 2,
+        .vendor = CPUID_VENDOR_AMD,
+        .family = 6,
+        .model = 10,
+        .stepping = 0,
+        /* Barton has SSE but not SSE2, unlike the generic "athlon" model */
+        .features[FEAT_1_EDX] =
+            (PPRO_FEATURES & ~CPUID_SSE2) | CPUID_PSE36 | CPUID_VME |
+            CPUID_MTRR | CPUID_MCA,
+        .features[FEAT_8000_0001_EDX] =
+            CPUID_EXT2_MMXEXT | CPUID_EXT2_3DNOW | CPUID_EXT2_3DNOWEXT,
+        .xlevel = 0x80000008,
+        .model_id = "AMD Athlon(tm) XP 2500+ @ 1.83GHz",
+    },
+    {
         .name = "n270",
         .level = 10,
         .vendor = CPUID_VENDOR_INTEL,

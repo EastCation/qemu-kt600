@@ -32,6 +32,9 @@
 #include "migration/vmstate.h"
 #include "hw/isa/apm.h"
 #include "hw/acpi/acpi.h"
+#include "hw/acpi/acpi_dev_interface.h"
+#include "hw/acpi/acpi_aml_interface.h"
+#include "hw/acpi/aml-build.h"
 #include "hw/i2c/pm_smbus.h"
 #include "qapi/error.h"
 #include "qemu/log.h"
@@ -40,21 +43,35 @@
 #include "qemu/timer.h"
 #include "trace.h"
 
-#define TYPE_VIA_PM "via-pm"
 OBJECT_DECLARE_SIMPLE_TYPE(ViaPMState, VIA_PM)
+
+/* General Purpose Event 0 block, same window as the PIIX4 uses. */
+#define VIA_GPE_BASE 0xafe0
+#define VIA_GPE_LEN  4
 
 struct ViaPMState {
     PCIDevice dev;
     MemoryRegion io;
+    MemoryRegion io_gpe;
     ACPIREGS ar;
     APMState apm;
     PMSMBus smb;
+    qemu_irq sci_irq;
+    uint32_t pm_io_base;
+    uint16_t sci_int;
+    uint32_t gpe0_blk;
+    uint32_t gpe0_blk_len;
+    uint8_t acpi_enable_cmd;
+    uint8_t acpi_disable_cmd;
+    bool default_pm_base;
+    bool acpi_always_on;
 };
 
 static void pm_io_space_update(ViaPMState *s)
 {
     uint32_t pmbase = pci_get_long(s->dev.config + 0x48) & 0xff80UL;
 
+    s->pm_io_base = pmbase;
     memory_region_transaction_begin();
     memory_region_set_address(&s->io, pmbase);
     memory_region_set_enabled(&s->io, s->dev.config[0x41] & BIT(7));
@@ -150,7 +167,9 @@ static void pm_update_sci(ViaPMState *s)
                   (ACPI_BITMASK_RT_CLOCK_ENABLE |
                    ACPI_BITMASK_POWER_BUTTON_ENABLE |
                    ACPI_BITMASK_GLOBAL_LOCK_ENABLE |
-                   ACPI_BITMASK_TIMER_ENABLE)) != 0);
+                   ACPI_BITMASK_TIMER_ENABLE)) != 0) ||
+                ((s->ar.gpe.sts[0] & s->ar.gpe.en[0]) != 0);
+    qemu_set_irq(s->sci_irq, sci_level);
     if (pci_get_byte(s->dev.config + PCI_INTERRUPT_PIN)) {
         /*
          * FIXME:
@@ -168,6 +187,32 @@ static void pm_update_sci(ViaPMState *s)
                        !(pmsts & ACPI_BITMASK_TIMER_STATUS));
 }
 
+static uint64_t via_gpe_read(void *opaque, hwaddr addr, unsigned width)
+{
+    ViaPMState *s = opaque;
+
+    return acpi_gpe_ioport_readb(&s->ar, addr);
+}
+
+static void via_gpe_write(void *opaque, hwaddr addr, uint64_t val,
+                          unsigned width)
+{
+    ViaPMState *s = opaque;
+
+    acpi_gpe_ioport_writeb(&s->ar, addr, val);
+    pm_update_sci(s);
+}
+
+static const MemoryRegionOps via_gpe_ops = {
+    .read = via_gpe_read,
+    .write = via_gpe_write,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 1,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
 static void pm_tmr_timer(ACPIREGS *ar)
 {
     ViaPMState *s = container_of(ar, ViaPMState, ar);
@@ -181,13 +226,20 @@ static void via_pm_reset(DeviceState *d)
     memset(s->dev.config + PCI_CONFIG_HEADER_SIZE, 0,
            PCI_CONFIG_SPACE_SIZE - PCI_CONFIG_HEADER_SIZE);
     /* Power Management IO base */
-    pci_set_long(s->dev.config + 0x48, 1);
+    if (s->default_pm_base) {
+        /* Legacy VIA PM base as programmed by a PC BIOS */
+        pci_set_long(s->dev.config + 0x48, 0x4000 | 1);
+        s->dev.config[0x41] |= 0x80;
+    } else {
+        pci_set_long(s->dev.config + 0x48, 1);
+    }
     /* SMBus IO base */
     pci_set_long(s->dev.config + 0x90, 1);
 
     acpi_pm1_evt_reset(&s->ar);
     acpi_pm1_cnt_reset(&s->ar);
     acpi_pm_tmr_reset(&s->ar);
+    acpi_gpe_reset(&s->ar);
     pm_update_sci(s);
 
     pm_io_space_update(s);
@@ -200,6 +252,7 @@ static void via_pm_realize(PCIDevice *dev, Error **errp)
 
     pci_set_word(dev->config + PCI_STATUS, PCI_STATUS_FAST_BACK |
                  PCI_STATUS_DEVSEL_MEDIUM);
+    qdev_init_gpio_out(DEVICE(dev), &s->sci_irq, 1);
 
     pm_smbus_init(DEVICE(s), &s->smb, false);
     memory_region_add_subregion(pci_address_space_io(dev), 0, &s->smb.io);
@@ -213,7 +266,53 @@ static void via_pm_realize(PCIDevice *dev, Error **errp)
 
     acpi_pm_tmr_init(&s->ar, pm_tmr_timer, &s->io);
     acpi_pm1_evt_init(&s->ar, pm_tmr_timer, &s->io);
-    acpi_pm1_cnt_init(&s->ar, &s->io, false, false, 2, false);
+    acpi_pm1_cnt_init(&s->ar, &s->io, false, false, 2, s->acpi_always_on);
+    acpi_gpe_init(&s->ar, VIA_GPE_LEN);
+
+    memory_region_init_io(&s->io_gpe, OBJECT(dev), &via_gpe_ops, s,
+                          "via-gpe0", VIA_GPE_LEN);
+    memory_region_add_subregion(pci_address_space_io(dev), VIA_GPE_BASE,
+                                &s->io_gpe);
+
+    /*
+     * Properties consumed by the ACPI table builder.  VIA south bridges
+     * route SCI to ISA IRQ 9.  GPE0 uses the same window as the PIIX4
+     * model so that GPE based events (such as the ACPI battery) work.
+     */
+    s->sci_int = 9;
+    s->gpe0_blk = VIA_GPE_BASE;
+    s->gpe0_blk_len = VIA_GPE_LEN;
+    s->acpi_enable_cmd = 0xf1;   /* ACPI_ENABLE */
+    s->acpi_disable_cmd = 0xf0;  /* ACPI_DISABLE */
+    object_property_add_uint32_ptr(OBJECT(s), ACPI_PM_PROP_PM_IO_BASE,
+                                   &s->pm_io_base, OBJ_PROP_FLAG_READ);
+    object_property_add_uint16_ptr(OBJECT(s), ACPI_PM_PROP_SCI_INT,
+                                   &s->sci_int, OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(OBJECT(s), ACPI_PM_PROP_GPE0_BLK,
+                                   &s->gpe0_blk, OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(OBJECT(s), ACPI_PM_PROP_GPE0_BLK_LEN,
+                                   &s->gpe0_blk_len, OBJ_PROP_FLAG_READ);
+    object_property_add_uint8_ptr(OBJECT(s), ACPI_PM_PROP_ACPI_ENABLE_CMD,
+                                  &s->acpi_enable_cmd, OBJ_PROP_FLAG_READ);
+    object_property_add_uint8_ptr(OBJECT(s), ACPI_PM_PROP_ACPI_DISABLE_CMD,
+                                  &s->acpi_disable_cmd, OBJ_PROP_FLAG_READ);
+}
+
+static const Property via_pm_properties[] = {
+    DEFINE_PROP_BOOL("default-pm-base", ViaPMState, default_pm_base, false),
+    DEFINE_PROP_BOOL("acpi-always-on", ViaPMState, acpi_always_on, false),
+};
+
+static void via_pm_ospm_status(AcpiDeviceIf *adev, ACPIOSTInfoList ***list)
+{
+    /* No ACPI hotplug slots are exposed through this interface. */
+}
+
+static void via_pm_send_gpe(AcpiDeviceIf *adev, AcpiEventStatusBits ev)
+{
+    ViaPMState *s = VIA_PM(adev);
+
+    acpi_send_gpe_event(&s->ar, s->sci_irq, ev);
 }
 
 typedef struct via_pm_init_info {
@@ -224,6 +323,7 @@ static void via_pm_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
+    AcpiDeviceIfClass *adevc = ACPI_DEVICE_IF_CLASS(klass);
     const ViaPMInitInfo *info = data;
 
     k->realize = via_pm_realize;
@@ -232,6 +332,9 @@ static void via_pm_class_init(ObjectClass *klass, const void *data)
     k->device_id = info->device_id;
     k->class_id = PCI_CLASS_BRIDGE_OTHER;
     k->revision = 0x40;
+    adevc->ospm_status = via_pm_ospm_status;
+    adevc->send_event = via_pm_send_gpe;
+    device_class_set_props(dc, via_pm_properties);
     device_class_set_legacy_reset(dc, via_pm_reset);
     /* Reason: part of VIA south bridge, does not exist stand alone */
     dc->user_creatable = false;
@@ -245,6 +348,7 @@ static const TypeInfo via_pm_info = {
     .abstract      = true,
     .interfaces = (const InterfaceInfo[]) {
         { INTERFACE_CONVENTIONAL_PCI_DEVICE },
+        { TYPE_ACPI_DEVICE_IF },
         { },
     },
 };
@@ -593,17 +697,36 @@ OBJECT_DECLARE_SIMPLE_TYPE(ViaISAState, VIA_ISA)
 struct ViaISAState {
     PCIDevice dev;
 
+    /* Integrated Super I/O is optional (VT8237 has none) */
+    bool has_superio;
+
+    /*
+     * When the machine provides its own PIC (x86 PC style), the bridge's
+     * ISA IRQ lines are exposed as "isa-irqs" outputs instead of being
+     * wired to an internal 8259.
+     */
+    bool has_pic;
+    /* Integrated PIT; PC machines let pc_basic_device_init() create it */
+    bool has_pit;
+    /* Optional USB 2.0 companion wiring for the integrated UHCIs */
+    char *uhci_masterbus;
+    uint32_t uhci_firstport;
+
     IRQState i8259_irq;
     qemu_irq cpu_intr;
-    qemu_irq *isa_irqs_in;
+    qemu_irq isa_irqs_in[ISA_NUM_IRQS];
     uint16_t irq_state[ISA_NUM_IRQS];
     ViaSuperIOState via_sio;
     MC146818RtcState rtc;
     PCIIDEState ide;
-    UHCIState uhci[2];
+    UHCIState uhci[3];
+    int uhci_count;
+    int usb_devfn_offset;
     ViaPMState pm;
     ViaAC97State ac97;
     PCIDevice mc97;
+    /* MC'97 modem codec (function 6); boards may turn it off */
+    bool mc97_enabled;
 };
 
 static const VMStateDescription vmstate_via = {
@@ -620,12 +743,34 @@ static void via_isa_init(Object *obj)
 {
     ViaISAState *s = VIA_ISA(obj);
 
+    /*
+     * Must exist before realize so that the board can wire them up before
+     * the ISA devices (PIT, RTC) created during realize capture the lines.
+     */
+    qdev_init_gpio_out_named(DEVICE(obj), s->isa_irqs_in, "isa-irqs",
+                             ISA_NUM_IRQS);
     object_initialize_child(obj, "rtc", &s->rtc, TYPE_MC146818_RTC);
     object_initialize_child(obj, "ide", &s->ide, TYPE_VIA_IDE);
-    object_initialize_child(obj, "uhci1", &s->uhci[0], TYPE_VT82C686B_USB_UHCI);
-    object_initialize_child(obj, "uhci2", &s->uhci[1], TYPE_VT82C686B_USB_UHCI);
-    object_initialize_child(obj, "ac97", &s->ac97, TYPE_VIA_AC97);
-    object_initialize_child(obj, "mc97", &s->mc97, TYPE_VIA_MC97);
+}
+
+static const Property via_isa_properties[] = {
+    /*
+     * Set to false when the machine provides its own 8259 pair (x86 PC
+     * machines do); the bridge then only routes its ISA IRQ lines out
+     * through the "isa-irqs" GPIOs.
+     */
+    DEFINE_PROP_BOOL("has-pic", ViaISAState, has_pic, true),
+    DEFINE_PROP_BOOL("has-pit", ViaISAState, has_pit, true),
+    DEFINE_PROP_STRING("uhci-masterbus", ViaISAState, uhci_masterbus),
+    DEFINE_PROP_UINT32("uhci-firstport", ViaISAState, uhci_firstport, 0),
+    DEFINE_PROP_BOOL("has-mc97", ViaISAState, mc97_enabled, true),
+};
+
+static void via_isa_class_init(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+
+    device_class_set_props(dc, via_isa_properties);
 }
 
 static const TypeInfo via_isa_info = {
@@ -633,6 +778,7 @@ static const TypeInfo via_isa_info = {
     .parent        = TYPE_PCI_DEVICE,
     .instance_size = sizeof(ViaISAState),
     .instance_init = via_isa_init,
+    .class_init    = via_isa_class_init,
     .abstract      = true,
     .interfaces    = (const InterfaceInfo[]) {
         { INTERFACE_CONVENTIONAL_PCI_DEVICE },
@@ -730,9 +876,18 @@ static void via_isa_realize(PCIDevice *d, Error **errp)
         return;
     }
 
-    s->isa_irqs_in = i8259_init(isa_bus, &s->i8259_irq);
+    if (s->has_pic) {
+        qemu_irq *i8259 = i8259_init(isa_bus, &s->i8259_irq);
+
+        for (i = 0; i < ISA_NUM_IRQS; i++) {
+            s->isa_irqs_in[i] = i8259[i];
+        }
+        g_free(i8259);
+    }
     isa_bus_register_input_irqs(isa_bus, s->isa_irqs_in);
-    i8254_pit_init(isa_bus, 0x40, 0, NULL);
+    if (s->has_pit) {
+        i8254_pit_init(isa_bus, 0x40, 0, NULL);
+    }
     i8257_dma_init(OBJECT(d), isa_bus, 0);
 
     /* RTC */
@@ -749,7 +904,8 @@ static void via_isa_realize(PCIDevice *d, Error **errp)
     }
 
     /* Super I/O */
-    if (!qdev_realize(DEVICE(&s->via_sio), BUS(isa_bus), errp)) {
+    if (s->has_superio &&
+        !qdev_realize(DEVICE(&s->via_sio), BUS(isa_bus), errp)) {
         return;
     }
 
@@ -764,8 +920,24 @@ static void via_isa_realize(PCIDevice *d, Error **errp)
     }
 
     /* Functions 2-3: USB Ports */
-    for (i = 0; i < ARRAY_SIZE(s->uhci); i++) {
-        qdev_prop_set_int32(DEVICE(&s->uhci[i]), "addr", d->devfn + 2 + i);
+    if (s->uhci_count > 1 && s->usb_devfn_offset < 0) {
+        /*
+         * On VT8237 the USB controllers are the only functions of their
+         * PCI slot (00:10.x), so the first one has to declare itself as
+         * multifunction.
+         */
+        qdev_prop_set_bit(DEVICE(&s->uhci[0]), "multifunction", true);
+    }
+    for (i = 0; i < s->uhci_count; i++) {
+        qdev_prop_set_int32(DEVICE(&s->uhci[i]), "addr",
+                            d->devfn + s->usb_devfn_offset + i);
+        if (s->uhci_masterbus) {
+            /* USB 1.1 ports are companions of the EHCI controller */
+            qdev_prop_set_string(DEVICE(&s->uhci[i]), "masterbus",
+                                 s->uhci_masterbus);
+            qdev_prop_set_uint32(DEVICE(&s->uhci[i]), "firstport",
+                                 s->uhci_firstport + i * UHCI_PORTS);
+        }
         if (!qdev_realize(DEVICE(&s->uhci[i]), BUS(pci_bus), errp)) {
             return;
         }
@@ -776,6 +948,8 @@ static void via_isa_realize(PCIDevice *d, Error **errp)
     if (!qdev_realize(DEVICE(&s->pm), BUS(pci_bus), errp)) {
         return;
     }
+    /* SCI is hardwired to ISA IRQ 9 on PC style boards */
+    qdev_connect_gpio_out(DEVICE(&s->pm), 0, s->isa_irqs_in[9]);
 
     /* Function 5: AC97 Audio */
     qdev_prop_set_int32(DEVICE(&s->ac97), "addr", d->devfn + 5);
@@ -784,9 +958,12 @@ static void via_isa_realize(PCIDevice *d, Error **errp)
     }
 
     /* Function 6: MC97 Modem */
-    qdev_prop_set_int32(DEVICE(&s->mc97), "addr", d->devfn + 6);
-    if (!qdev_realize(DEVICE(&s->mc97), BUS(pci_bus), errp)) {
-        return;
+    if (s->mc97_enabled) {
+        object_initialize_child(OBJECT(s), "mc97", &s->mc97, TYPE_VIA_MC97);
+        qdev_prop_set_int32(DEVICE(&s->mc97), "addr", d->devfn + 6);
+        if (!qdev_realize(DEVICE(&s->mc97), BUS(pci_bus), errp)) {
+            return;
+        }
     }
 }
 
@@ -799,7 +976,7 @@ static void vt82c686b_write_config(PCIDevice *d, uint32_t addr,
 
     trace_via_isa_write(addr, val, len);
     pci_default_write_config(d, addr, val, len);
-    if (addr == 0x85) {
+    if (addr == 0x85 && s->has_superio) {
         /* BIT(1): enable or disable superio config io ports */
         via_superio_io_enable(&s->via_sio, val & BIT(1));
     }
@@ -829,8 +1006,14 @@ static void vt82c686b_init(Object *obj)
 {
     ViaISAState *s = VIA_ISA(obj);
 
+    s->has_superio = true;
+    s->uhci_count = 2;
+    s->usb_devfn_offset = 2;
     object_initialize_child(obj, "sio", &s->via_sio, TYPE_VT82C686B_SUPERIO);
     object_initialize_child(obj, "pm", &s->pm, TYPE_VT82C686B_PM);
+    object_initialize_child(obj, "uhci1", &s->uhci[0], TYPE_VT82C686B_USB_UHCI);
+    object_initialize_child(obj, "uhci2", &s->uhci[1], TYPE_VT82C686B_USB_UHCI);
+    object_initialize_child(obj, "ac97", &s->ac97, TYPE_VIA_AC97);
 }
 
 static void vt82c686b_class_init(ObjectClass *klass, const void *data)
@@ -868,7 +1051,7 @@ static void vt8231_write_config(PCIDevice *d, uint32_t addr,
 
     trace_via_isa_write(addr, val, len);
     pci_default_write_config(d, addr, val, len);
-    if (addr == 0x50) {
+    if (addr == 0x50 && s->has_superio) {
         /* BIT(2): enable or disable superio config io ports */
         via_superio_io_enable(&s->via_sio, val & BIT(2));
     }
@@ -894,8 +1077,14 @@ static void vt8231_init(Object *obj)
 {
     ViaISAState *s = VIA_ISA(obj);
 
+    s->has_superio = true;
+    s->uhci_count = 2;
+    s->usb_devfn_offset = 2;
     object_initialize_child(obj, "sio", &s->via_sio, TYPE_VT8231_SUPERIO);
     object_initialize_child(obj, "pm", &s->pm, TYPE_VT8231_PM);
+    object_initialize_child(obj, "uhci1", &s->uhci[0], TYPE_VT82C686B_USB_UHCI);
+    object_initialize_child(obj, "uhci2", &s->uhci[1], TYPE_VT82C686B_USB_UHCI);
+    object_initialize_child(obj, "ac97", &s->ac97, TYPE_VIA_AC97);
 }
 
 static void vt8231_class_init(ObjectClass *klass, const void *data)
@@ -925,6 +1114,124 @@ static const TypeInfo vt8231_isa_info = {
 };
 
 
+/* TYPE_VT8237_ISA */
+/*
+ * The VT8237 south bridge has no integrated Super I/O (boards pair it with
+ * an external LPC Super I/O chip) and uses different PCI IDs than the
+ * VT82C686B.  Everything else is still handled by the generic VIA code.
+ */
+
+static void vt8237_write_config(PCIDevice *d, uint32_t addr,
+                                uint32_t val, int len)
+{
+    trace_via_isa_write(addr, val, len);
+    pci_default_write_config(d, addr, val, len);
+}
+
+static void vt8237_isa_reset(DeviceState *dev)
+{
+    ViaISAState *s = VIA_ISA(dev);
+    uint8_t *pci_conf = s->dev.config;
+
+    pci_set_long(pci_conf + PCI_CAPABILITY_LIST, 0x000000c0);
+    pci_set_word(pci_conf + PCI_COMMAND, PCI_COMMAND_IO | PCI_COMMAND_MEMORY |
+                 PCI_COMMAND_MASTER | PCI_COMMAND_SPECIAL);
+    pci_set_word(pci_conf + PCI_STATUS, PCI_STATUS_DEVSEL_MEDIUM);
+}
+
+static void vt8237_init(Object *obj)
+{
+    ViaISAState *s = VIA_ISA(obj);
+
+    s->has_superio = false;
+    /*
+     * USB lives in its own PCI slot (00:10.0 - 00:10.2) on VT8237, not
+     * next to the ISA bridge as on the VT82C686B.  The USB 2.0 (EHCI)
+     * controller is created by the machine.
+     */
+    s->uhci_count = 3;
+    s->usb_devfn_offset = -8;
+    object_initialize_child(obj, "pm", &s->pm, TYPE_VT82C686B_PM);
+    /* VT8237 relies on the legacy 0x4000 PM base being programmed */
+    qdev_prop_set_bit(DEVICE(&s->pm), "default-pm-base", true);
+    /* The PM block has no SMM hand-off, ACPI mode is always active */
+    qdev_prop_set_bit(DEVICE(&s->pm), "acpi-always-on", true);
+    object_initialize_child(obj, "uhci1", &s->uhci[0], TYPE_VT8237_USB_UHCI(0));
+    object_initialize_child(obj, "uhci2", &s->uhci[1], TYPE_VT8237_USB_UHCI(1));
+    object_initialize_child(obj, "uhci3", &s->uhci[2], TYPE_VT8237_USB_UHCI(2));
+    object_initialize_child(obj, "ac97", &s->ac97, TYPE_VT8237_AC97);
+}
+
+/*
+ * Export the PIRQ routing registers to ACPI.  The VT8237 squeezes the four
+ * PIRQ routes into three bytes (0x55: bits 7-4 PIRQA, 0x56: bits 3-0 PIRQB
+ * and 7-4 PIRQC, 0x57: bits 7-4 PIRQD), so the AML fields are four bits
+ * wide and a zero value means "not routed".  The link devices themselves
+ * are emitted by the x86 ACPI table builder, which knows the slot the
+ * bridge lives in.
+ */
+static void vt8237_isa_build_aml(AcpiDevAmlIf *adev, Aml *scope)
+{
+    PCIDevice *d = PCI_DEVICE(adev);
+    Aml *sb_scope = aml_scope("\\_SB");
+    Aml *field;
+    char *region = g_strdup_printf("PCI0.S%02X.P40C", d->devfn);
+
+    aml_append(scope, aml_operation_region("P40C", AML_PCI_CONFIG,
+                                           aml_int(0x55), 3));
+    field = aml_field(region, AML_BYTE_ACC, AML_NOLOCK, AML_PRESERVE);
+    aml_append(field, aml_reserved_field(4));
+    aml_append(field, aml_named_field("PRQ0", 4));
+    aml_append(field, aml_named_field("PRQ1", 4));
+    aml_append(field, aml_named_field("PRQ2", 4));
+    aml_append(field, aml_reserved_field(4));
+    aml_append(field, aml_named_field("PRQ3", 4));
+    aml_append(sb_scope, field);
+    aml_append(scope, sb_scope);
+    g_free(region);
+
+    /*
+     * Emit the standard ISA devices (PS/2 keyboard and mouse, RTC,
+     * serial and parallel ports, floppy controller, ...).  Did we skip
+     * this the DSDT would describe the bridge but none of its children,
+     * and Windows would not find its keyboard at all.
+     */
+    qbus_build_aml(qdev_get_child_bus(DEVICE(adev), "isa.0"), scope);
+}
+
+static void vt8237_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
+    AcpiDevAmlIfClass *adevc = ACPI_DEV_AML_IF_CLASS(klass);
+
+    adevc->build_dev_aml = vt8237_isa_build_aml;
+    k->realize = via_isa_realize;
+    k->config_write = vt8237_write_config;
+    k->vendor_id = PCI_VENDOR_ID_VIA;
+    k->device_id = PCI_DEVICE_ID_VIA_8237_ISA;
+    k->class_id = PCI_CLASS_BRIDGE_ISA;
+    k->revision = 0x00;
+    device_class_set_legacy_reset(dc, vt8237_isa_reset);
+    dc->desc = "VT8237 ISA bridge";
+    dc->vmsd = &vmstate_via;
+    /* Reason: part of VIA VT8237 southbridge, needs to be wired up */
+    dc->user_creatable = false;
+}
+
+static const TypeInfo vt8237_isa_info = {
+    .name          = TYPE_VT8237_ISA,
+    .parent        = TYPE_VIA_ISA,
+    .instance_size = sizeof(ViaISAState),
+    .instance_init = vt8237_init,
+    .class_init    = vt8237_class_init,
+    .interfaces    = (const InterfaceInfo[]) {
+        { TYPE_ACPI_DEV_AML_IF },
+        { },
+    },
+};
+
+
 static void vt82c686b_register_types(void)
 {
     type_register_static(&via_pm_info);
@@ -936,6 +1243,7 @@ static void vt82c686b_register_types(void)
     type_register_static(&via_isa_info);
     type_register_static(&vt82c686b_isa_info);
     type_register_static(&vt8231_isa_info);
+    type_register_static(&vt8237_isa_info);
 }
 
 type_init(vt82c686b_register_types)

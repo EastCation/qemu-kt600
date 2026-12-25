@@ -76,9 +76,9 @@ static void codec_reset(ViaAC97State *s)
     CODEC_REG(s, AC97_Extended_Audio_Ctrl_Stat) = 0x0400;
     CODEC_REG(s, AC97_PCM_Front_DAC_Rate) = 48000;
     CODEC_REG(s, AC97_PCM_LR_ADC_Rate) = 48000;
-    /* Sigmatel 9766 (STAC9766) */
-    CODEC_REG(s, AC97_Vendor_ID1) = 0x8384;
-    CODEC_REG(s, AC97_Vendor_ID2) = 0x7666;
+    /* VIA VT1612A, the 2-channel codec used on the KT600 boards */
+    CODEC_REG(s, AC97_Vendor_ID1) = 0x1106;
+    CODEC_REG(s, AC97_Vendor_ID2) = 0x1612;
 }
 
 static uint16_t codec_read(ViaAC97State *s, uint8_t addr)
@@ -242,6 +242,31 @@ static void open_voice_out(ViaAC97State *s)
     s->vo = audio_be_open_out(s->audio_be, s->vo, "via-ac97.out", s, out_cb, &as);
 }
 
+/*
+ * Execute an AC'97 codec access command from the 32-bit register at 0x80.
+ * Bit 23 selects a read, bits 22:16 hold the codec register index and the
+ * low 16 bits hold the data.  The controller sets bit 25 (primary codec
+ * data valid) once a read has completed.
+ */
+static void ac97_cmd_exec(ViaAC97State *s, uint32_t val)
+{
+    unsigned codec = val >> 30;
+    unsigned reg = (val >> 16) & 0x7f;
+    uint16_t data;
+
+    if (codec != 0) {
+        /* Only the primary codec is wired up. */
+        data = 0xffff;
+    } else if (val & BIT(23)) {
+        data = codec_read(s, reg);
+    } else {
+        data = val & 0xffff;
+        codec_write(s, reg, data);
+    }
+    s->ac97_cmd = (val & 0xc0ff0000U) | data | BIT(25);
+    trace_via_ac97_cmd_exec(codec, reg, data, !!(val & BIT(23)));
+}
+
 static uint64_t sgd_read(void *opaque, hwaddr addr, unsigned size)
 {
     ViaAC97State *s = opaque;
@@ -269,8 +294,10 @@ static uint64_t sgd_read(void *opaque, hwaddr addr, unsigned size)
     case 0x10:
         /* silence unimplemented log message that happens at every IRQ */
         break;
-    case 0x80:
-        val = s->ac97_cmd;
+    case 0x80 ... 0x83:
+        /* AC'97 codec access register, also accessed byte-wise. */
+        val = (s->ac97_cmd >> ((addr - 0x80) * 8)) &
+              ((1ULL << (size * 8)) - 1);
         break;
     case 0x84:
         val = s->aur.stat & STAT_FLAG;
@@ -348,20 +375,25 @@ static void sgd_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
         s->aur.base = val & ~1ULL;
         s->aur.curr = s->aur.base;
         break;
-    case 0x80:
-        if (val >> 30) {
-            /* we only have primary codec */
-            break;
-        }
-        if (val & BIT(23)) { /* read reg */
-            s->ac97_cmd = val & 0xc0ff0000ULL;
-            s->ac97_cmd |= codec_read(s, (val >> 16) & 0x7f);
-            s->ac97_cmd |= BIT(25); /* data valid */
-        } else {
-            s->ac97_cmd = val & 0xc0ffffffULL;
-            codec_write(s, (val >> 16) & 0x7f, val);
+    case 0x80 ... 0x83:
+    {
+        unsigned shift = (addr - 0x80) * 8;
+        uint64_t mask = ((1ULL << (size * 8)) - 1) << shift;
+
+        /*
+         * The codec access register is a 32-bit register that some guest
+         * drivers access byte by byte.  Assemble the value from the byte
+         * lanes, then issue the command when the register index is
+         * written (Windows) or when the whole register is written at once
+         * (Linux).
+         */
+        s->ac97_cmd = (s->ac97_cmd & ~mask) |
+                      (((uint64_t)val << shift) & mask);
+        if (addr == 0x82 || (addr == 0x80 && size == 4)) {
+            ac97_cmd_exec(s, s->ac97_cmd);
         }
         break;
+    }
     case 0xc:
     case 0x84:
         /* Read only */
@@ -527,9 +559,31 @@ static const TypeInfo via_mc97_info = {
     },
 };
 
+/*
+ * VT8237 variant of the AC'97 controller.  Same implementation, but with
+ * the device ID and revision used by the VT8237 south bridge.
+ */
+static void vt8237_ac97_class_init(ObjectClass *klass, const void *data)
+{
+    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
+
+    k->device_id = PCI_DEVICE_ID_VIA_8237_AC97;
+    k->revision = 0x60;
+    /* Subsystem ID used by VIA's own AC'97 drivers. */
+    k->subsystem_vendor_id = PCI_VENDOR_ID_VIA;
+    k->subsystem_id = 0x4552;
+}
+
+static const TypeInfo vt8237_ac97_info = {
+    .name          = TYPE_VT8237_AC97,
+    .parent        = TYPE_VIA_AC97,
+    .class_init    = vt8237_ac97_class_init,
+};
+
 static void via_ac97_register_types(void)
 {
     type_register_static(&via_ac97_info);
+    type_register_static(&vt8237_ac97_info);
     type_register_static(&via_mc97_info);
 }
 

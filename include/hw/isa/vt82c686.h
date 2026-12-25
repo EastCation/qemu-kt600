@@ -4,12 +4,18 @@
 #include "hw/pci/pci_device.h"
 #include "qemu/audio.h"
 
+#define TYPE_VT8237_ISA "vt8237-isa"
 #define TYPE_VT82C686B_ISA "vt82c686b-isa"
 #define TYPE_VT82C686B_USB_UHCI "vt82c686b-usb-uhci"
+#define TYPE_VT8237_USB_UHCI(index) "vt8237-usb-uhci" #index
+#define TYPE_VT8237_EHCI "vt8237-ehci"
+#define TYPE_VT8237_AC97 "vt8237-ac97"
+#define TYPE_VT6420_SATA "vt6420-sata"
 #define TYPE_VT8231_ISA "vt8231-isa"
 #define TYPE_VIA_AC97 "via-ac97"
 #define TYPE_VIA_IDE "via-ide"
 #define TYPE_VIA_MC97 "via-mc97"
+#define TYPE_VIA_PM "via-pm"
 
 typedef struct {
     uint8_t stat;

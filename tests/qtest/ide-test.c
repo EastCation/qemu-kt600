@@ -744,6 +744,11 @@ static void test_identify(void)
     ret = memcmp(&buf[23], "version ", 8);
     g_assert(ret == 0);
 
+    /* The default model name is that of a real PATA disk */
+    string_cpu_to_be16(&buf[27], 40);
+    ret = memcmp(&buf[27], "ST380011A", 9);
+    g_assert(ret == 0);
+
     /* Write cache enabled bit */
     assert_bit_set(buf[85], 0x20);
 
@@ -1882,6 +1887,756 @@ static void test_cdrom_dma_raw(void)
     cdrom_read_impl(4, CDROM_DMA | CDROM_RAW);
 }
 
+/*
+ * Local-only CD-DA tests: build a two-track CUE/BIN image and drive the
+ * ATAPI commands a real audio CD player would use.
+ */
+#define CDDA_TRACK1_SECTORS 375
+#define CDDA_TRACK2_SECTORS 300
+#define CDDA_TOTAL_SECTORS  (CDDA_TRACK1_SECTORS + CDDA_TRACK2_SECTORS)
+
+static char *cdda_cue_path;
+
+static void cdda_make_image(void)
+{
+    const char *bin = tmp_path[1];
+    const char *base;
+    uint8_t sec[ATAPI_RAW_SIZE];
+    FILE *fh;
+    FILE *cue;
+    int i, j;
+
+    fh = fopen(bin, "wb+");
+    g_assert(fh != NULL);
+    for (i = 0; i < CDDA_TOTAL_SECTORS; i++) {
+        memset(sec, i & 0xff, sizeof(sec));
+        /* a distinct marker at the start of every sector */
+        for (j = 0; j < 4; j++) {
+            sec[j] = (i >> (8 * j)) & 0xff;
+        }
+        g_assert_cmpint(fwrite(sec, sizeof(sec), 1, fh), ==, 1);
+    }
+    fclose(fh);
+
+    base = strrchr(bin, '/');
+    base = base ? base + 1 : bin;
+    {
+        const char *bs = strrchr(base, '\\');
+        if (bs) {
+            base = bs + 1;
+        }
+    }
+
+    cdda_cue_path = g_strdup_printf("%s.cue", bin);
+    cue = fopen(cdda_cue_path, "w");
+    g_assert(cue != NULL);
+    fprintf(cue, "FILE \"%s\" BINARY\n", base);
+    fprintf(cue, "  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n");
+    fprintf(cue, "  TRACK 02 AUDIO\n    INDEX 01 00:05:00\n");
+    fclose(cue);
+}
+
+/*
+ * Mixed-mode image: a MODE1/2048 data track followed by two audio tracks in
+ * the same FILE, so the byte offsets of the audio tracks are not simply
+ * frame * 2352.  Track 1 is 150 data sectors (2 s), tracks 2 and 3 are 150
+ * audio sectors each.
+ */
+#define CDDA_MIXED_SECTORS 150
+
+static void cdda_make_mixed_image(void)
+{
+    const char *bin = tmp_path[1];
+    const char *base;
+    uint8_t data_sec[2048];
+    uint8_t audio_sec[ATAPI_RAW_SIZE];
+    FILE *fh;
+    FILE *cue;
+    int i, j;
+
+    fh = fopen(bin, "wb+");
+    g_assert(fh != NULL);
+    for (i = 0; i < CDDA_MIXED_SECTORS; i++) {
+        memset(data_sec, i & 0xff, sizeof(data_sec));
+        for (j = 0; j < 4; j++) {
+            data_sec[j] = (i >> (8 * j)) & 0xff;
+        }
+        g_assert_cmpint(fwrite(data_sec, sizeof(data_sec), 1, fh), ==, 1);
+    }
+    for (i = 0; i < CDDA_MIXED_SECTORS * 2; i++) {
+        memset(audio_sec, (0xa0 + i) & 0xff, sizeof(audio_sec));
+        for (j = 0; j < 4; j++) {
+            audio_sec[j] = (i >> (8 * j)) & 0xff;
+        }
+        g_assert_cmpint(fwrite(audio_sec, sizeof(audio_sec), 1, fh), ==, 1);
+    }
+    fclose(fh);
+
+    base = strrchr(bin, '/');
+    base = base ? base + 1 : bin;
+    {
+        const char *bs = strrchr(base, '\\');
+        if (bs) {
+            base = bs + 1;
+        }
+    }
+
+    cdda_cue_path = g_strdup_printf("%s.cue", bin);
+    cue = fopen(cdda_cue_path, "w");
+    g_assert(cue != NULL);
+    fprintf(cue, "FILE \"%s\" BINARY\n", base);
+    fprintf(cue, "  TRACK 01 MODE1/2048\n    INDEX 01 00:00:00\n");
+    fprintf(cue, "  TRACK 02 AUDIO\n    INDEX 00 00:02:00\n");
+    fprintf(cue, "    INDEX 01 00:02:00\n");
+    fprintf(cue, "  TRACK 03 AUDIO\n    INDEX 01 00:04:00\n");
+    fclose(cue);
+}
+
+
+/* Send a 12-byte ATAPI command and read back its data phase via PIO. */
+static uint8_t atapi_cmd_status(QTestState *qts, QPCIDevice *dev,
+                                QPCIBar ide_bar, const uint8_t cdb[12],
+                                void *rx, size_t rxlen)
+{
+    uint8_t pkt[12];
+    uint8_t data;
+    size_t got = 0;
+    int i;
+
+    memcpy(pkt, cdb, sizeof(pkt));
+
+    qpci_io_writeb(dev, ide_bar, reg_device, 0);
+    qpci_io_writeb(dev, ide_bar, reg_lba_middle, BYTE_COUNT_LIMIT & 0xff);
+    qpci_io_writeb(dev, ide_bar, reg_lba_high,
+                   (BYTE_COUNT_LIMIT >> 8) & 0xff);
+    qpci_io_writeb(dev, ide_bar, reg_command, CMD_PACKET);
+    nsleep(qts, 400);
+    data = ide_wait_clear(qts, BSY);
+    assert_bit_set(data, DRQ | DRDY);
+    assert_bit_clear(data, ERR | DF | BSY);
+
+    for (i = 0; i < 6; i++) {
+        qpci_io_writew(dev, ide_bar, reg_data,
+                       pkt[2 * i] | (pkt[2 * i + 1] << 8));
+    }
+
+    if (rxlen == 0) {
+        ide_wait_intr(qts, IDE_PRIMARY_IRQ);
+        data = ide_wait_clear(qts, BSY);
+        assert_bit_clear(data, DRQ | BSY);
+        return data;
+    }
+
+    while (got < rxlen) {
+        size_t chunk = MIN((size_t)(BYTE_COUNT_LIMIT & ~1), rxlen - got);
+        size_t j;
+
+        ide_wait_intr(qts, IDE_PRIMARY_IRQ);
+        data = ide_wait_clear(qts, BSY);
+        g_assert_cmphex(data & (DRQ | ERR | DF), ==, DRQ);
+
+        /* The last burst may be an odd number of bytes. */
+        for (j = 0; j < DIV_ROUND_UP(chunk, 2); j++) {
+            uint16_t w = cpu_to_le16(qpci_io_readw(dev, ide_bar, reg_data));
+
+            ((uint8_t *)rx)[got + 2 * j] = w & 0xff;
+            if (2 * j + 1 < chunk) {
+                ((uint8_t *)rx)[got + 2 * j + 1] = w >> 8;
+            }
+        }
+        got += chunk;
+    }
+
+    ide_wait_intr(qts, IDE_PRIMARY_IRQ);
+    data = ide_wait_clear(qts, DRQ);
+    assert_bit_clear(data, DRQ | ERR | DF | BSY);
+    return data;
+}
+
+/* Send a command that must succeed (no data phase). */
+static void atapi_cmd_ok_cdb(QTestState *qts, QPCIDevice *dev,
+                             QPCIBar ide_bar, const uint8_t cdb[12])
+{
+    uint8_t data = atapi_cmd_status(qts, dev, ide_bar, cdb, NULL, 0);
+
+    g_assert_cmphex(data & (ERR | DF), ==, 0);
+}
+
+/* Send a command and return its status (used for expected failures). */
+static uint8_t atapi_cmd_cdb(QTestState *qts, QPCIDevice *dev,
+                             QPCIBar ide_bar, const uint8_t cdb[12])
+{
+    return atapi_cmd_status(qts, dev, ide_bar, cdb, NULL, 0);
+}
+
+static void atapi_cmd(QTestState *qts, QPCIDevice *dev, QPCIBar ide_bar,
+                      const uint8_t cdb[12], void *rx, size_t rxlen)
+{
+    atapi_cmd_status(qts, dev, ide_bar, cdb, rx, rxlen);
+}
+
+/*
+ * Audio image with an in-file pregap (INDEX 00 of track 2 present in the
+ * BIN), which is what most CUE/BIN rips of audio CDs look like.
+ */
+static void cdda_make_pregap_image(void)
+{
+    const char *bin = tmp_path[1];
+    const char *base;
+    uint8_t sec[ATAPI_RAW_SIZE];
+    FILE *fh;
+    FILE *cue;
+    int i, j;
+
+    fh = fopen(bin, "wb+");
+    g_assert(fh != NULL);
+    for (i = 0; i < CDDA_TRACK1_SECTORS + CDDA_TRACK2_SECTORS; i++) {
+        memset(sec, (0xa0 + i) & 0xff, sizeof(sec));
+        for (j = 0; j < 4; j++) {
+            sec[j] = (i >> (8 * j)) & 0xff;
+        }
+        g_assert_cmpint(fwrite(sec, sizeof(sec), 1, fh), ==, 1);
+    }
+    fclose(fh);
+
+    base = strrchr(bin, '/');
+    base = base ? base + 1 : bin;
+    {
+        const char *bs = strrchr(base, '\\');
+        if (bs) {
+            base = bs + 1;
+        }
+    }
+
+    cdda_cue_path = g_strdup_printf("%s.cue", bin);
+    cue = fopen(cdda_cue_path, "w");
+    g_assert(cue != NULL);
+    fprintf(cue, "FILE \"%s\" BINARY\n", base);
+    fprintf(cue, "  TRACK 01 AUDIO\n    INDEX 01 00:00:00\n");
+    fprintf(cue, "  TRACK 02 AUDIO\n    INDEX 00 00:02:00\n");
+    fprintf(cue, "    INDEX 01 00:03:00\n");
+    fprintf(cue, "  TRACK 03 AUDIO\n    INDEX 01 00:04:00\n");
+    fclose(cue);
+}
+
+static QTestState *cdda_test_start_common(QPCIDevice **dev, QPCIBar *bmdma_bar,
+                                          QPCIBar *ide_bar, int kind)
+{
+    QTestState *qts;
+
+    if (kind == 2) {
+        cdda_make_pregap_image();
+    } else if (kind == 1) {
+        cdda_make_mixed_image();
+    } else {
+        cdda_make_image();
+    }
+    qts = ide_test_start(
+        "-audiodev none,id=noaudio "
+        "-drive if=none,file=%s,format=cdda,id=sr0,index=0 "
+        "-device ide-cd,drive=sr0,bus=ide.0", cdda_cue_path);
+    *dev = get_pci_device(qts, bmdma_bar, ide_bar);
+    qtest_irq_intercept_in(qts, "ioapic");
+    return qts;
+}
+
+static QTestState *cdda_test_start(QPCIDevice **dev, QPCIBar *bmdma_bar,
+                                   QPCIBar *ide_bar)
+{
+    return cdda_test_start_common(dev, bmdma_bar, ide_bar, 0);
+}
+
+/* Start a CD-ROM whose device properties are given by @devopts. */
+static QTestState *cdda_test_start_custom(QPCIDevice **dev, QPCIBar *bmdma_bar,
+                                          QPCIBar *ide_bar, const char *devopts)
+{
+    QTestState *qts;
+
+    cdda_make_image();
+    qts = ide_test_start(
+        "-audiodev none,id=noaudio "
+        "-drive if=none,file=%s,format=cdda,id=sr0,index=0 "
+        "-device ide-cd,drive=sr0,bus=ide.0,%s", cdda_cue_path, devopts);
+    *dev = get_pci_device(qts, bmdma_bar, ide_bar);
+    qtest_irq_intercept_in(qts, "ioapic");
+    return qts;
+}
+
+static void cdda_test_stop(QTestState *qts, QPCIDevice *dev)
+{
+    free_pci_device(dev);
+    ide_test_quit(qts);
+    g_free(cdda_cue_path);
+    cdda_cue_path = NULL;
+}
+
+static void test_cdda_toc(void)
+{
+    QTestState *qts;
+    QPCIDevice *dev;
+    QPCIBar bmdma_bar, ide_bar;
+    uint8_t cdb[12] = { 0x43, 0x02, 0, 0, 0, 0, 0, 0x01, 0x00, 0x00, 0, 0 };
+    uint8_t buf[512];
+
+    qts = cdda_test_start(&dev, &bmdma_bar, &ide_bar);
+
+    /* Format 0, MSF addresses, from the first track */
+    memset(buf, 0, sizeof(buf));
+    atapi_cmd(qts, dev, ide_bar, cdb, buf, 28);
+    g_assert_cmpint(buf[0] << 8 | buf[1], ==, 26);
+    g_assert_cmpint(buf[2], ==, 1);
+    g_assert_cmpint(buf[3], ==, 2);
+    g_assert_cmpint(buf[4], ==, 0);
+    g_assert_cmpint(buf[5], ==, 0x10);      /* audio, ADR=1 */
+    g_assert_cmpint(buf[6], ==, 1);
+    g_assert_cmpint(buf[7], ==, 0);
+    g_assert_cmpint(buf[8], ==, 0);
+    g_assert_cmpint(buf[9], ==, 0);         /* M */
+    g_assert_cmpint(buf[10], ==, 2);        /* S: 00:02:00 */
+    g_assert_cmpint(buf[11], ==, 0);        /* F */
+    g_assert_cmpint(buf[12], ==, 0);
+    g_assert_cmpint(buf[13], ==, 0x10);
+    g_assert_cmpint(buf[14], ==, 2);
+    g_assert_cmpint(buf[17], ==, 0);
+    g_assert_cmpint(buf[18], ==, 7);        /* 00:07:00 */
+    g_assert_cmpint(buf[19], ==, 0);
+    g_assert_cmpint(buf[20], ==, 0);
+    g_assert_cmpint(buf[21], ==, 0x10);
+    g_assert_cmpint(buf[22], ==, 0xaa);
+    g_assert_cmpint(buf[25], ==, 0);
+    g_assert_cmpint(buf[26], ==, 11);       /* lead-out 00:11:00 */
+    g_assert_cmpint(buf[27], ==, 0);
+
+    /* Format 1, single session descriptor */
+    cdb[9] = 0x40;
+    memset(buf, 0, sizeof(buf));
+    atapi_cmd(qts, dev, ide_bar, cdb, buf, 12);
+    g_assert_cmpint(buf[1], ==, 0x0a);
+    g_assert_cmpint(buf[2], ==, 1);
+    g_assert_cmpint(buf[3], ==, 1);
+    g_assert_cmpint(buf[5], ==, 0x10);
+    g_assert_cmpint(buf[6], ==, 1);
+    g_assert_cmpint(buf[9], ==, 0);
+    g_assert_cmpint(buf[10], ==, 2);
+
+    /* Format 2, raw TOC with A0/A1/A2 */
+    cdb[9] = 0x80;
+    memset(buf, 0, sizeof(buf));
+    atapi_cmd(qts, dev, ide_bar, cdb, buf, 59);
+    g_assert_cmpint(buf[0] << 8 | buf[1], ==, 57);
+    g_assert_cmpint(buf[4], ==, 1);         /* A0 session */
+    g_assert_cmpint(buf[7], ==, 0xa0);
+    g_assert_cmpint(buf[12], ==, 1);        /* first track number */
+    g_assert_cmpint(buf[13], ==, 0x00);     /* disc type: CD-DA */
+    g_assert_cmpint(buf[15], ==, 1);        /* A1 session */
+    g_assert_cmpint(buf[18], ==, 0xa1);
+    g_assert_cmpint(buf[23], ==, 2);        /* last track number */
+    g_assert_cmpint(buf[26], ==, 1);        /* A2 session */
+    g_assert_cmpint(buf[29], ==, 0xa2);
+    g_assert_cmpint(buf[34], ==, 0);        /* lead-out 00:11:00 */
+    g_assert_cmpint(buf[35], ==, 11);
+    g_assert_cmpint(buf[36], ==, 0);
+    g_assert_cmpint(buf[37], ==, 1);        /* track 1 */
+    g_assert_cmpint(buf[40], ==, 1);
+    g_assert_cmpint(buf[45], ==, 0);        /* 00:02:00 */
+    g_assert_cmpint(buf[46], ==, 2);
+    g_assert_cmpint(buf[47], ==, 0);
+    g_assert_cmpint(buf[48], ==, 1);        /* track 2 */
+    g_assert_cmpint(buf[51], ==, 2);
+    g_assert_cmpint(buf[56], ==, 0);        /* 00:07:00 */
+    g_assert_cmpint(buf[57], ==, 7);
+    g_assert_cmpint(buf[58], ==, 0);
+
+    cdda_test_stop(qts, dev);
+}
+
+/* The ATAPI INQUIRY response must describe a real DVD-ROM drive. */
+static void test_cdda_inquiry(void)
+{
+    QTestState *qts;
+    QPCIDevice *dev;
+    QPCIBar bmdma_bar, ide_bar;
+    uint8_t inquiry[12] = { 0x12, 0, 0, 0, 36, 0, 0, 0, 0, 0, 0, 0 };
+    uint8_t buf[36];
+
+    qts = cdda_test_start(&dev, &bmdma_bar, &ide_bar);
+
+    memset(buf, 0, sizeof(buf));
+    atapi_cmd(qts, dev, ide_bar, inquiry, buf, sizeof(buf));
+    g_assert_cmpint(buf[0], ==, 0x05);      /* CD-ROM */
+    g_assert_cmpint(buf[1], ==, 0x80);      /* removable */
+    g_assert_cmpint(memcmp(buf + 8, "BENQ    ", 8), ==, 0);
+    g_assert_cmpint(memcmp(buf + 16, "DVDROM DD185G   ", 16), ==, 0);
+    g_assert_cmpint(memcmp(buf + 32, "GB33", 4), ==, 0);
+
+    cdda_test_stop(qts, dev);
+}
+
+/* An explicit model/ver must override the defaults in INQUIRY. */
+static void test_cdda_inquiry_model(void)
+{
+    QTestState *qts;
+    QPCIDevice *dev;
+    QPCIBar bmdma_bar, ide_bar;
+    uint8_t inquiry[12] = { 0x12, 0, 0, 0, 36, 0, 0, 0, 0, 0, 0, 0 };
+    uint8_t buf[36];
+
+    qts = cdda_test_start_custom(&dev, &bmdma_bar, &ide_bar,
+                                 "model=\"HL-DT-ST DVD-ROM GT30N\",ver=1.00");
+
+    memset(buf, 0, sizeof(buf));
+    atapi_cmd(qts, dev, ide_bar, inquiry, buf, sizeof(buf));
+    g_assert_cmpint(memcmp(buf + 8, "HL-DT-ST", 8), ==, 0);
+    g_assert_cmpint(memcmp(buf + 16, "DVD-ROM GT30N   ", 16), ==, 0);
+    g_assert_cmpint(memcmp(buf + 32, "1.00", 4), ==, 0);
+
+    cdda_test_stop(qts, dev);
+}
+
+static void test_cdda_disc_information(void)
+{
+    QTestState *qts;
+    QPCIDevice *dev;
+    QPCIBar bmdma_bar, ide_bar;
+    uint8_t cdb[12] = { 0x51, 0, 0, 0, 0, 0, 0, 0x00, 0x22, 0, 0, 0 };
+    uint8_t buf[34];
+
+    qts = cdda_test_start(&dev, &bmdma_bar, &ide_bar);
+    memset(buf, 0, sizeof(buf));
+    atapi_cmd(qts, dev, ide_bar, cdb, buf, sizeof(buf));
+
+    g_assert_cmpint(buf[1], ==, 0x20);
+    g_assert_cmpint(buf[2], ==, 0x0e);
+    g_assert_cmpint(buf[3], ==, 1);
+    g_assert_cmpint(buf[4], ==, 1);
+    g_assert_cmpint(buf[5], ==, 1);
+    g_assert_cmpint(buf[6], ==, 2);
+    g_assert_cmpint(buf[7], ==, 0x20);
+    g_assert_cmpint(buf[8], ==, 0x00);
+    g_assert_cmpint(buf[21], ==, 0);
+    g_assert_cmpint(buf[22], ==, 11);
+    g_assert_cmpint(buf[23], ==, 0);
+
+    cdda_test_stop(qts, dev);
+}
+
+static uint8_t cdda_subchannel(QTestState *qts, QPCIDevice *dev,
+                               QPCIBar ide_bar, int format, int msf, bool subq,
+                               uint8_t *buf, int rxlen)
+{
+    uint8_t cdb[12] = { 0x42, 0, 0, 0, 0, 0, 0, 0x00, 0x18, 0, 0, 0 };
+
+    cdb[1] = msf ? 0x02 : 0;
+    if (subq) {
+        cdb[2] = 0x40;
+        cdb[3] = format;
+    }
+    memset(buf, 0, 24);
+    atapi_cmd(qts, dev, ide_bar, cdb, buf, rxlen);
+    return buf[1];
+}
+
+static void test_cdda_subchannel(void)
+{
+    QTestState *qts;
+    QPCIDevice *dev;
+    QPCIBar bmdma_bar, ide_bar;
+    uint8_t buf[24];
+
+    qts = cdda_test_start(&dev, &bmdma_bar, &ide_bar);
+
+    /* No SUBQ: just the four header bytes. */
+    g_assert_cmpint(cdda_subchannel(qts, dev, ide_bar, 1, 1, false, buf, 4),
+                    ==, 0x13);
+    g_assert_cmpint(buf[3], ==, 0);         /* not a subchannel reply */
+
+    /* Stopped, format 1, MSF. */
+    g_assert_cmpint(cdda_subchannel(qts, dev, ide_bar, 1, 1, true, buf, 16),
+                    ==, 0x13);
+    g_assert_cmpint(buf[3], ==, 12);
+    g_assert_cmpint(buf[4], ==, 1);
+    g_assert_cmpint(buf[5], ==, 0x10);
+    g_assert_cmpint(buf[6], ==, 1);
+    g_assert_cmpint(buf[7], ==, 1);
+    g_assert_cmpint(buf[8], ==, 0);
+    g_assert_cmpint(buf[9], ==, 0);
+    g_assert_cmpint(buf[10], ==, 2);        /* absolute 00:02:00 */
+    g_assert_cmpint(buf[11], ==, 0);
+    g_assert_cmpint(buf[12], ==, 0);
+    g_assert_cmpint(buf[13], ==, 0);        /* relative 00:00:00 */
+    g_assert_cmpint(buf[14], ==, 0);
+    g_assert_cmpint(buf[15], ==, 0);
+
+    /* Format 2: MCN/ISRC area (all zeroes) plus absolute frame. */
+    g_assert_cmpint(cdda_subchannel(qts, dev, ide_bar, 2, 1, true, buf, 24),
+                    ==, 0x13);
+    g_assert_cmpint(buf[3], ==, 20);
+    g_assert_cmpint(buf[4], ==, 2);
+    g_assert_cmpint(buf[8], ==, 0);
+    g_assert_cmpint(buf[23], ==, 0);
+
+    cdda_test_stop(qts, dev);
+}
+
+static void test_cdda_playback(void)
+{
+    QTestState *qts;
+    QPCIDevice *dev;
+    QPCIBar bmdma_bar, ide_bar;
+    uint8_t buf[24];
+    uint8_t play[12] = { 0xa5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    uint8_t pause_resume[12] = { 0x4b, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    uint8_t stop[12] = { 0x4e, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+
+    qts = cdda_test_start(&dev, &bmdma_bar, &ide_bar);
+
+    /* Play the whole disc from LBA 0. */
+    atapi_cmd_ok_cdb(qts, dev, ide_bar, play);
+    g_assert_cmpint(cdda_subchannel(qts, dev, ide_bar, 1, 0, true, buf, 16), ==,
+                    0x11);
+    g_assert_cmpint(buf[6], ==, 1);
+    g_assert_cmpint(buf[7], ==, 1);
+
+    /* Pause, then resume. */
+    atapi_cmd_ok_cdb(qts, dev, ide_bar, pause_resume);
+    g_assert_cmpint(cdda_subchannel(qts, dev, ide_bar, 1, 0, true, buf, 16), ==,
+                    0x12);
+    pause_resume[8] = 1;
+    atapi_cmd_ok_cdb(qts, dev, ide_bar, pause_resume);
+    g_assert_cmpint(cdda_subchannel(qts, dev, ide_bar, 1, 0, true, buf, 16), ==,
+                    0x11);
+
+    /* Stop. */
+    atapi_cmd_ok_cdb(qts, dev, ide_bar, stop);
+    g_assert_cmpint(cdda_subchannel(qts, dev, ide_bar, 1, 0, true, buf, 16), ==,
+                    0x13);
+
+    /* Playing from a position that is not an audio track must fail. */
+    memset(play, 0, sizeof(play));
+    play[0] = 0xa5;
+    stl_be_p(play + 2, CDDA_TOTAL_SECTORS + 10);
+    g_assert_cmphex(atapi_cmd_cdb(qts, dev, ide_bar, play) & ERR, ==, ERR);
+    g_assert_cmpint(cdda_subchannel(qts, dev, ide_bar, 1, 0, true, buf, 16), ==,
+                    0x13);
+
+    cdda_test_stop(qts, dev);
+}
+
+static void test_cdda_read_cd(void)
+{
+    QTestState *qts;
+    QPCIDevice *dev;
+    QPCIBar bmdma_bar, ide_bar;
+    uint8_t cdb[12] = { 0xbe, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x10, 0, 0 };
+    uint8_t buf[ATAPI_RAW_SIZE];
+    int sector;
+
+    qts = cdda_test_start(&dev, &bmdma_bar, &ide_bar);
+
+    /* First sector of track 1. */
+    atapi_cmd(qts, dev, ide_bar, cdb, buf, sizeof(buf));
+    g_assert_cmpint(buf[0], ==, 0);
+    g_assert_cmpint(buf[1], ==, 0);
+    g_assert_cmpint(buf[2], ==, 0);
+    g_assert_cmpint(buf[3], ==, 0);
+    g_assert_cmpint(buf[10], ==, 0x00);
+    g_assert_cmpint(buf[2351], ==, 0x00);
+
+    /* A sector in the middle of track 2. */
+    sector = CDDA_TRACK1_SECTORS + 100;
+    stl_be_p(cdb + 2, sector);
+    memset(buf, 0, sizeof(buf));
+    atapi_cmd(qts, dev, ide_bar, cdb, buf, sizeof(buf));
+    g_assert_cmpint(buf[0], ==, (sector >> 0) & 0xff);
+    g_assert_cmpint(buf[1], ==, (sector >> 8) & 0xff);
+    g_assert_cmpint(buf[2], ==, (sector >> 16) & 0xff);
+    g_assert_cmpint(buf[3], ==, 0);
+    g_assert_cmpint(buf[100], ==, sector & 0xff);
+
+    /* Raw 2352-byte read (sync + header + data + EDC/ECC). */
+    cdb[9] = 0xf8;
+    stl_be_p(cdb + 2, CDDA_TRACK1_SECTORS);
+    memset(buf, 0, sizeof(buf));
+    atapi_cmd(qts, dev, ide_bar, cdb, buf, sizeof(buf));
+    g_assert_cmpint(buf[0], ==, (CDDA_TRACK1_SECTORS >> 0) & 0xff);
+    g_assert_cmpint(buf[1], ==, (CDDA_TRACK1_SECTORS >> 8) & 0xff);
+    g_assert_cmpint(buf[3], ==, 0x00);
+
+    cdda_test_stop(qts, dev);
+}
+
+static void test_cdda_read_cd_dma(void)
+{
+    QTestState *qts;
+    QPCIDevice *dev;
+    QPCIBar bmdma_bar, ide_bar;
+    uintptr_t guest_buf;
+    PrdtEntry prdt[1];
+    uint8_t buf[ATAPI_RAW_SIZE];
+    int sector = CDDA_TRACK1_SECTORS + 42;
+
+    qts = cdda_test_start(&dev, &bmdma_bar, &ide_bar);
+    guest_buf = guest_alloc(&guest_malloc, sizeof(buf));
+    prdt[0].addr = cpu_to_le32(guest_buf);
+    prdt[0].size = cpu_to_le32(sizeof(buf) | PRDT_EOT);
+
+    send_dma_request_dev(qts, dev, bmdma_bar, ide_bar, CMD_PACKET, sector, 1,
+                         prdt, ARRAY_SIZE(prdt), send_scsi_cdb_read_cd);
+    qtest_memread(qts, guest_buf, buf, sizeof(buf));
+
+    g_assert_cmpint(buf[0], ==, (sector >> 0) & 0xff);
+    g_assert_cmpint(buf[1], ==, (sector >> 8) & 0xff);
+    g_assert_cmpint(buf[2], ==, (sector >> 16) & 0xff);
+    g_assert_cmpint(buf[3], ==, 0);
+    g_assert_cmpint(buf[4], ==, sector & 0xff);
+
+    cdda_test_stop(qts, dev);
+}
+
+/*
+ * Mixed-mode CUE: a MODE1/2048 data track and two audio tracks sharing one
+ * BIN file.  Checks that byte offsets account for each track's sector size.
+ */
+static void test_cdda_mixed(void)
+{
+    QTestState *qts;
+    QPCIDevice *dev;
+    QPCIBar bmdma_bar, ide_bar;
+    uint8_t toc[12] = { 0x43, 0x02, 0, 0, 0, 0, 0, 0x01, 0, 0, 0, 0 };
+    uint8_t cdb[12];
+    uint8_t buf[ATAPI_RAW_SIZE];
+
+    qts = cdda_test_start_common(&dev, &bmdma_bar, &ide_bar, 1);
+
+    /* TOC: data track first, then two audio tracks. */
+    memset(buf, 0, sizeof(buf));
+    atapi_cmd(qts, dev, ide_bar, toc, buf, 36);
+    g_assert_cmpint(buf[0] << 8 | buf[1], ==, 34);
+    g_assert_cmpint(buf[2], ==, 1);
+    g_assert_cmpint(buf[3], ==, 3);
+    g_assert_cmpint(buf[5], ==, 0x14);      /* track 1: data */
+    g_assert_cmpint(buf[6], ==, 1);
+    g_assert_cmpint(buf[10], ==, 2);        /* 00:02:00 */
+    g_assert_cmpint(buf[13], ==, 0x10);     /* track 2: audio */
+    g_assert_cmpint(buf[14], ==, 2);
+    g_assert_cmpint(buf[18], ==, 4);        /* 00:04:00 */
+    g_assert_cmpint(buf[21], ==, 0x10);     /* track 3: audio */
+    g_assert_cmpint(buf[22], ==, 3);
+    g_assert_cmpint(buf[26], ==, 6);        /* 00:06:00 */
+    g_assert_cmpint(buf[34], ==, 8);        /* lead-out 00:08:00 */
+
+    /* READ CD with user data on the data track returns 2048 bytes. */
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0xbe;
+    cdb[5] = 1;
+    cdb[8] = 1;
+    cdb[9] = 0x10;
+    memset(buf, 0, sizeof(buf));
+    atapi_cmd(qts, dev, ide_bar, cdb, buf, 2048);
+    g_assert_cmpint(buf[0], ==, 1);
+    g_assert_cmpint(buf[4], ==, 1);
+
+    /* Raw read of the data track synthesises the 2352-byte header. */
+    stl_be_p(cdb + 2, 1);
+    cdb[9] = 0xf8;
+    memset(buf, 0, sizeof(buf));
+    atapi_cmd(qts, dev, ide_bar, cdb, buf, 2352);
+    g_assert_cmpint(buf[0], ==, 0);
+    g_assert_cmpint(buf[1], ==, 0xff);
+    g_assert_cmpint(buf[15], ==, 1);        /* mode 1 */
+    g_assert_cmpint(buf[12], ==, 0);        /* absolute 00:02:01 */
+    g_assert_cmpint(buf[13], ==, 2);
+    g_assert_cmpint(buf[14], ==, 1);
+    g_assert_cmpint(buf[16], ==, 1);        /* payload starts here */
+    g_assert_cmpint(buf[100], ==, 1);
+
+    /* Audio track 2 starts at its own file offset, not frame * 2352. */
+    cdb[9] = 0x10;
+    stl_be_p(cdb + 2, CDDA_MIXED_SECTORS);
+    memset(buf, 0, sizeof(buf));
+    atapi_cmd(qts, dev, ide_bar, cdb, buf, 2352);
+    g_assert_cmpint(buf[0], ==, 0);
+    g_assert_cmpint(buf[4], ==, 0xa0);
+
+    stl_be_p(cdb + 2, CDDA_MIXED_SECTORS + 1);
+    memset(buf, 0, sizeof(buf));
+    atapi_cmd(qts, dev, ide_bar, cdb, buf, 2352);
+    g_assert_cmpint(buf[0], ==, 1);
+    g_assert_cmpint(buf[4], ==, 0xa1);
+
+    /* Audio track 3 starts at LBA 300. */
+    stl_be_p(cdb + 2, CDDA_MIXED_SECTORS * 2);
+    memset(buf, 0, sizeof(buf));
+    atapi_cmd(qts, dev, ide_bar, cdb, buf, 2352);
+    g_assert_cmpint(buf[0], ==, 0x96);
+    g_assert_cmpint(buf[4], ==, 0x36);
+
+    /* The plain 2048-byte read path still reaches the data track. */
+    memset(cdb, 0, sizeof(cdb));
+    cdb[0] = 0x28;
+    cdb[5] = 1;                 /* LBA 1 */
+    cdb[8] = 1;
+    memset(buf, 0, sizeof(buf));
+    atapi_cmd(qts, dev, ide_bar, cdb, buf, 2048);
+    g_assert_cmpint(buf[0], ==, 1);
+    g_assert_cmpint(buf[4], ==, 1);
+
+    cdda_test_stop(qts, dev);
+}
+
+/* CUE/BIN with an in-file pregap before track 2. */
+static void test_cdda_pregap(void)
+{
+    QTestState *qts;
+    QPCIDevice *dev;
+    QPCIBar bmdma_bar, ide_bar;
+    uint8_t toc[12] = { 0x43, 0x02, 0, 0, 0, 0, 0, 0x01, 0, 0, 0, 0 };
+    uint8_t cdb[12] = { 0xbe, 0, 0, 0, 0, 0, 0, 0, 0x01, 0x10, 0, 0 };
+    uint8_t buf[ATAPI_RAW_SIZE];
+
+    qts = cdda_test_start_common(&dev, &bmdma_bar, &ide_bar, 2);
+
+    memset(buf, 0, sizeof(buf));
+    atapi_cmd(qts, dev, ide_bar, toc, buf, 36);
+    g_assert_cmpint(buf[0] << 8 | buf[1], ==, 34);
+    g_assert_cmpint(buf[2], ==, 1);
+    g_assert_cmpint(buf[3], ==, 3);
+    g_assert_cmpint(buf[10], ==, 2);        /* track 1 at 00:02:00 */
+    g_assert_cmpint(buf[18], ==, 5);        /* track 2 at 00:05:00 */
+    g_assert_cmpint(buf[26], ==, 6);        /* track 3 at 00:06:00 */
+    g_assert_cmpint(buf[34], ==, 11);       /* lead-out 00:11:00 */
+
+    /* First sector after track 1 is the pregap, still addressable. */
+    stl_be_p(cdb + 2, CDDA_TRACK1_SECTORS);
+    memset(buf, 0, sizeof(buf));
+    atapi_cmd(qts, dev, ide_bar, cdb, buf, 2352);
+    g_assert_cmpint(buf[0], ==, CDDA_TRACK1_SECTORS & 0xff);
+    g_assert_cmpint(buf[4], ==, (0xa0 + CDDA_TRACK1_SECTORS) & 0xff);
+
+    /* Last pregap sector. */
+    stl_be_p(cdb + 2, 224);
+    memset(buf, 0, sizeof(buf));
+    atapi_cmd(qts, dev, ide_bar, cdb, buf, 2352);
+    g_assert_cmpint(buf[0], ==, 224);
+    g_assert_cmpint(buf[4], ==, (0xa0 + 224) & 0xff);
+
+    /* First sector of track 2's data (INDEX 01). */
+    stl_be_p(cdb + 2, 225);
+    memset(buf, 0, sizeof(buf));
+    atapi_cmd(qts, dev, ide_bar, cdb, buf, 2352);
+    g_assert_cmpint(buf[0], ==, 225);
+    g_assert_cmpint(buf[4], ==, (0xa0 + 225) & 0xff);
+
+    /* Track 3 starts at LBA 300. */
+    stl_be_p(cdb + 2, 300);
+    memset(buf, 0, sizeof(buf));
+    atapi_cmd(qts, dev, ide_bar, cdb, buf, 2352);
+    g_assert_cmpint(buf[0], ==, 300 & 0xff);
+    g_assert_cmpint(buf[4], ==, (0xa0 + 300) & 0xff);
+
+    cdda_test_stop(qts, dev);
+}
+
 int main(int argc, char **argv)
 {
     const char *base;
@@ -1957,6 +2712,17 @@ int main(int argc, char **argv)
     qtest_add_func("/ide/cdrom/dma_large", test_cdrom_dma_large);
     qtest_add_func("/ide/cdrom/pio_raw", test_cdrom_pio_raw);
     qtest_add_func("/ide/cdrom/dma_raw", test_cdrom_dma_raw);
+
+    qtest_add_func("/ide/cdda/toc", test_cdda_toc);
+    qtest_add_func("/ide/cdda/inquiry", test_cdda_inquiry);
+    qtest_add_func("/ide/cdda/inquiry_model", test_cdda_inquiry_model);
+    qtest_add_func("/ide/cdda/disc_information", test_cdda_disc_information);
+    qtest_add_func("/ide/cdda/subchannel", test_cdda_subchannel);
+    qtest_add_func("/ide/cdda/playback", test_cdda_playback);
+    qtest_add_func("/ide/cdda/read_cd", test_cdda_read_cd);
+    qtest_add_func("/ide/cdda/read_cd_dma", test_cdda_read_cd_dma);
+    qtest_add_func("/ide/cdda/mixed", test_cdda_mixed);
+    qtest_add_func("/ide/cdda/pregap", test_cdda_pregap);
 
     ret = g_test_run();
 

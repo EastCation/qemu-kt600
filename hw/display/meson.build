@@ -64,6 +64,18 @@ system_ss.add(when: 'CONFIG_XLNX_DISPLAYPORT', if_true: files('xlnx_dp.c'))
 system_ss.add(when: 'CONFIG_ARTIST', if_true: files('artist.c'))
 
 system_ss.add(when: 'CONFIG_ATI_VGA', if_true: [files('ati.c', 'ati_2d.c', 'ati_dbg.c'), pixman])
+system_ss.add(when: 'CONFIG_RV350_VGA', if_true: files(
+  'rv350_pci.c',
+  'rv350_regs.c',
+  'rv350_display.c',
+  'rv350_memory.c',
+  'rv350_2d.c',
+  'rv350_cp.c',
+  'rv350_3d.c',
+  'rv350_vertex.c',
+  'rv350_tex.c',
+  'rv350_pixel.c',
+))
 
 system_ss.add(when: [pvg, 'CONFIG_MAC_PVG_PCI'],     if_true: [files('apple-gfx.m', 'apple-gfx-pci.m')])
 system_ss.add(when: [pvg, 'CONFIG_MAC_PVG_MMIO'],    if_true: [files('apple-gfx.m', 'apple-gfx-mmio.m')])
@@ -146,3 +158,13 @@ endif
 system_ss.add(when: 'CONFIG_OMAP', if_true: files('omap_lcdc.c'))
 
 modules += { 'hw-display': hw_display_modules }
+
+# 3Dfx Voodoo3 / Banshee (appended by apply.py)
+system_ss.add(when: 'CONFIG_VOODOO3', if_true: [files(
+  'voodoo3.c',
+  'voodoo3_render.c',
+  'voodoo3_texture.c',
+  'voodoo3_display.c',
+  'voodoo3_setup.c',
+  'voodoo3_dither_tables.c',
+), pixman])

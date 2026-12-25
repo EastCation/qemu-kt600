@@ -224,6 +224,12 @@
 #define PCI_DEVICE_ID_VIA_MC97           0x3068
 #define PCI_DEVICE_ID_VIA_8231_ISA       0x8231
 #define PCI_DEVICE_ID_VIA_8231_PM        0x8235
+#define PCI_DEVICE_ID_VIA_8237_ISA       0x3227
+#define PCI_DEVICE_ID_VIA_8237_PM        0x3227  /* function 4 */
+#define PCI_DEVICE_ID_VIA_8237_AC97      0x3059
+#define PCI_DEVICE_ID_VIA_8237_SATA      0x3149
+#define PCI_DEVICE_ID_VIA_EHCI           0x3104
+#define PCI_DEVICE_ID_VIA_KT600          0x3189
 
 #define PCI_VENDOR_ID_MARVELL            0x11ab
 #define PCI_DEVICE_ID_MARVELL_MV6436X    0x6460

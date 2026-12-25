@@ -126,6 +126,9 @@ struct SCSIDiskState {
     NotifierWithReturn migration_notifier;
 };
 
+/* Serial numbers handed out to emulated disks that do not have one. */
+static unsigned scsi_disk_serial;
+
 static void scsi_free_request(SCSIRequest *req)
 {
     SCSIDiskReq *r = DO_UPCAST(SCSIDiskReq, req, req);
@@ -2643,8 +2646,17 @@ static void scsi_hd_realize(SCSIDevice *dev, Error **errp)
     }
     s->qdev.blocksize = s->qdev.conf.logical_block_size;
     s->qdev.type = TYPE_DISK;
+    if (!s->vendor) {
+        s->vendor = g_strdup("SEAGATE");
+    }
+    if (!s->version) {
+        s->version = g_strdup("0003");
+    }
+    if (!s->serial) {
+        s->serial = g_strdup_printf("3KS%05u", ++scsi_disk_serial);
+    }
     if (!s->product) {
-        s->product = g_strdup("QEMU HARDDISK");
+        s->product = g_strdup("ST336607LC");
     }
     scsi_realize(&s->qdev, errp);
 }
@@ -2670,8 +2682,17 @@ static void scsi_cd_realize(SCSIDevice *dev, Error **errp)
     s->qdev.blocksize = blocksize;
     s->qdev.type = TYPE_ROM;
     s->features |= 1 << SCSI_DISK_F_REMOVABLE;
+    if (!s->vendor) {
+        s->vendor = g_strdup("BENQ");
+    }
+    if (!s->version) {
+        s->version = g_strdup("GB33");
+    }
+    if (!s->serial) {
+        s->serial = g_strdup_printf("BENQ%08u", ++scsi_disk_serial);
+    }
     if (!s->product) {
-        s->product = g_strdup("QEMU CD-ROM");
+        s->product = g_strdup("DVDROM DD185G");
     }
     scsi_realize(&s->qdev, errp);
 }

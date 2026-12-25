@@ -348,6 +348,19 @@ static void i440fx_class_init(ObjectClass *klass, const void *data)
     dc->hotpluggable   = false;
 }
 
+/*
+ * VIA KT600 north bridge, modelled on top of the i440FX memory
+ * controller.  Only the PCI identity differs from a plain i440FX.
+ */
+static void kt600_host_class_init(ObjectClass *klass, const void *data)
+{
+    PCIDeviceClass *k = PCI_DEVICE_CLASS(klass);
+
+    k->vendor_id = PCI_VENDOR_ID_VIA;
+    k->device_id = PCI_DEVICE_ID_VIA_KT600;
+    k->revision = 0x80;
+}
+
 static const TypeInfo i440fx_info = {
     .name          = TYPE_I440FX_PCI_DEVICE,
     .parent        = TYPE_PCI_DEVICE,
@@ -358,6 +371,12 @@ static const TypeInfo i440fx_info = {
         { INTERFACE_CONVENTIONAL_PCI_DEVICE },
         { },
     },
+};
+
+static const TypeInfo kt600_host_info = {
+    .name          = TYPE_KT600_PCI_HOST_BRIDGE,
+    .parent        = TYPE_I440FX_PCI_DEVICE,
+    .class_init    = kt600_host_class_init,
 };
 
 static const char *i440fx_pcihost_root_bus_path(PCIHostState *host_bridge,
@@ -422,6 +441,7 @@ static const TypeInfo i440fx_pcihost_info = {
 static void i440fx_register_types(void)
 {
     type_register_static(&i440fx_info);
+    type_register_static(&kt600_host_info);
     type_register_static(&i440fx_pcihost_info);
 }
 

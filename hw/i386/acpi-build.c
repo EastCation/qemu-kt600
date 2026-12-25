@@ -39,6 +39,7 @@
 #include "hw/nvram/fw_cfg.h"
 #include "hw/acpi/bios-linker-loader.h"
 #include "hw/acpi/acpi_aml_interface.h"
+#include "hw/acpi/battery.h"
 #include "hw/input/i8042.h"
 #include "hw/acpi/memory_hotplug.h"
 #include "system/tpm.h"
@@ -47,6 +48,7 @@
 #include "hw/acpi/vmclock.h"
 #include "hw/acpi/erst.h"
 #include "hw/acpi/piix4.h"
+#include "hw/isa/vt82c686.h"
 #include "system/tpm_backend.h"
 #include "hw/rtc/mc146818rtc_regs.h"
 #include "migration/vmstate.h"
@@ -200,7 +202,8 @@ static void acpi_get_pm_info(MachineState *machine, AcpiPmInfo *pm)
 {
     Object *piix = object_resolve_type_unambiguous(TYPE_PIIX4_PM, NULL);
     Object *lpc = object_resolve_type_unambiguous(TYPE_ICH9_LPC_DEVICE, NULL);
-    Object *obj = piix ? piix : lpc;
+    Object *via = object_resolve_type_unambiguous(TYPE_VIA_PM, NULL);
+    Object *obj = piix ? piix : lpc ? lpc : via;
     QObject *o;
     pm->cpu_hp_io_base = 0;
     pm->pcihp_io_base = 0;
@@ -211,7 +214,7 @@ static void acpi_get_pm_info(MachineState *machine, AcpiPmInfo *pm)
 
     assert(obj);
     init_common_fadt_data(machine, obj, &pm->fadt);
-    if (piix) {
+    if (piix || via) {
         /* w2k requires FADT(rev1) or it won't boot, keep PC compatible */
         pm->fadt.rev = 1;
         pm->cpu_hp_io_base = PIIX4_CPU_HOTPLUG_IO_BASE;
@@ -620,6 +623,131 @@ static Aml *build_irq_status_method(void)
     return method;
 }
 
+/* VIA VT8237 PIRQ links: a zero routing value means "not routed". */
+static Aml *build_via_irq_status_method(void)
+{
+    Aml *if_ctx;
+    Aml *method = aml_method("IQST", 1, AML_NOTSERIALIZED);
+
+    if_ctx = aml_if(aml_and(aml_arg(0), aml_int(0x0F), NULL));
+    aml_append(if_ctx, aml_return(aml_int(0x0B)));
+    aml_append(method, if_ctx);
+    aml_append(method, aml_return(aml_int(0x09)));
+    return method;
+}
+
+static Aml *build_via_link_dev(const char *name, uint8_t uid, Aml *reg)
+{
+    Aml *dev;
+    Aml *crs;
+    Aml *method;
+    /*
+     * IRQ 5 is left out of the PCI link resources: it is the classic
+     * legacy IRQ for ISA sound cards / the MPU-401, and the machine
+     * creates the MPU-401 as a fixed-IRQ ISA device.  If the OS is
+     * allowed to route a PCI function (for example the VT8237 USB
+     * controller) to IRQ 5 as well, Windows reports a resource conflict
+     * because the ISA device cannot share interrupts.
+     */
+    uint32_t irqs[] = {10, 11};
+
+    dev = aml_device("%s", name);
+    aml_append(dev, aml_name_decl("_HID", aml_eisaid("PNP0C0F")));
+    aml_append(dev, aml_name_decl("_UID", aml_int(uid)));
+
+    crs = aml_resource_template();
+    aml_append(crs, aml_interrupt(AML_CONSUMER, AML_LEVEL, AML_ACTIVE_HIGH,
+                                  AML_SHARED, irqs, ARRAY_SIZE(irqs)));
+    aml_append(dev, aml_name_decl("_PRS", crs));
+
+    method = aml_method("_STA", 0, AML_NOTSERIALIZED);
+    aml_append(method, aml_return(aml_call1("IQST", reg)));
+    aml_append(dev, method);
+
+    method = aml_method("_DIS", 0, AML_NOTSERIALIZED);
+    aml_append(method, aml_store(aml_int(0), reg));
+    aml_append(dev, method);
+
+    method = aml_method("_CRS", 0, AML_NOTSERIALIZED);
+    aml_append(method, aml_return(aml_call1("IQCR", reg)));
+    aml_append(dev, method);
+
+    method = aml_method("_SRS", 1, AML_NOTSERIALIZED);
+    aml_append(method, aml_create_dword_field(aml_arg(0), aml_int(5), "PRRI"));
+    aml_append(method, aml_store(aml_name("PRRI"), reg));
+    aml_append(dev, method);
+
+    return dev;
+}
+
+/*
+ * VIA south bridges route PCI INTx to PIRQ[A-D] with the same slot based
+ * swizzle as the PIIX, but without the dedicated SCI link on slot 1.
+ */
+static Aml *build_via_prt(bool fixed_irq_routing)
+{
+    const int nroutes = 128;
+    Aml *rt_pkg, *method;
+    int pin;
+
+    method = aml_method("_PRT", 0, AML_NOTSERIALIZED);
+    rt_pkg = aml_package(nroutes);
+
+    for (pin = 0; pin < nroutes; pin++) {
+        Aml *pkg = aml_package(4);
+        int slot = pin >> 2;
+        static const char link_name[][5] = {"LNKD", "LNKA", "LNKB", "LNKC"};
+        int hash = (slot + pin) & 3;
+
+        aml_append(pkg, aml_int((slot << 16) | 0xFFFF));
+        aml_append(pkg, aml_int(pin & 3));
+        if (fixed_irq_routing) {
+            /* Match kt600_firmware_defaults_reset(): A/B=10, C/D=11. */
+            static const uint8_t irqs[] = {11, 10, 10, 11};
+
+            aml_append(pkg, aml_int(0));
+            aml_append(pkg, aml_int(irqs[hash]));
+        } else {
+            aml_append(pkg, aml_name("%s", link_name[hash]));
+            aml_append(pkg, aml_int(0));
+        }
+        aml_append(rt_pkg, pkg);
+    }
+
+    aml_append(method, aml_return(rt_pkg));
+
+    return method;
+}
+
+static void build_via_pci0_int(Aml *table)
+{
+    Aml *sb_scope = aml_scope("_SB");
+    Aml *pci0_scope = aml_scope("PCI0");
+    Object *machine = OBJECT(qdev_get_machine());
+    bool fixed_irq_routing =
+        object_property_find(machine, "x-via-fixed-irq-routing") &&
+        object_property_get_bool(machine, "x-via-fixed-irq-routing",
+                                 &error_abort);
+
+    aml_append(pci0_scope, build_via_prt(fixed_irq_routing));
+    aml_append(sb_scope, pci0_scope);
+
+    if (fixed_irq_routing) {
+        aml_append(table, sb_scope);
+        return;
+    }
+
+    aml_append(sb_scope, build_via_irq_status_method());
+    aml_append(sb_scope, build_iqcr_method(false));
+
+    aml_append(sb_scope, build_via_link_dev("LNKA", 0, aml_name("PRQ0")));
+    aml_append(sb_scope, build_via_link_dev("LNKB", 1, aml_name("PRQ1")));
+    aml_append(sb_scope, build_via_link_dev("LNKC", 2, aml_name("PRQ2")));
+    aml_append(sb_scope, build_via_link_dev("LNKD", 3, aml_name("PRQ3")));
+
+    aml_append(table, sb_scope);
+}
+
 static void build_piix4_pci0_int(Aml *table)
 {
     Aml *dev;
@@ -860,6 +988,7 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
     Object *i440fx = object_resolve_type_unambiguous(TYPE_I440FX_PCI_HOST_BRIDGE,
                                                      NULL);
     Object *q35 = object_resolve_type_unambiguous(TYPE_Q35_HOST_DEVICE, NULL);
+    Object *via_isa = object_resolve_type_unambiguous(TYPE_VT8237_ISA, NULL);
     CrsRangeEntry *entry;
     Aml *dsdt, *sb_scope, *scope, *dev, *method, *field, *pkg, *crs;
     CrsRangeSet crs_range_set;
@@ -898,7 +1027,11 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
         if (pm->pcihp_bridge_en || pm->pcihp_root_en) {
             build_acpi_pci_hotplug(dsdt, AML_SYSTEM_IO, pm->pcihp_io_base);
         }
-        build_piix4_pci0_int(dsdt);
+        if (via_isa) {
+            build_via_pci0_int(dsdt);
+        } else {
+            build_piix4_pci0_int(dsdt);
+        }
     } else if (q35) {
         sb_scope = aml_scope("_SB");
         dev = aml_device("PCI0");
@@ -966,6 +1099,8 @@ build_dsdt(GArray *table_data, BIOSLinker *linker,
         }
     }
     aml_append(dsdt, scope);
+
+    build_battery_aml(dsdt);
 
     {
         CPUHotplugFeatures opts = {

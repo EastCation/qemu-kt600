@@ -17,6 +17,7 @@ extern I8259PICState *isa_pic;
  * return an (allocated) array of 16 input IRQs.
  */
 qemu_irq *i8259_init(ISABus *bus, qemu_irq parent_irq_in);
+void i8259_set_elcr(uint8_t master, uint8_t slave);
 qemu_irq *kvm_i8259_init(ISABus *bus);
 int pic_get_output(I8259PICState *s);
 int pic_read_irq(I8259PICState *s);

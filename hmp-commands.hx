@@ -225,7 +225,8 @@ ERST
         .name       = "change",
         .args_type  = "device:B,force:-f,target:F,arg:s?,read-only-mode:s?",
         .params     = "device [-f] filename [format [read-only-mode]]",
-        .help       = "change a removable medium, optional format, use -f to force the operation",
+        .help       = "change a removable medium (use -f to force), or use "
+                      "change battery on|off|<0-100>",
         .cmd        = hmp_change,
     },
 
@@ -263,6 +264,11 @@ SRST
 
       (qemu) change vnc password
       Password: ********
+
+  ``change battery on|off|``\ *percentage*
+
+    Start or stop charging, or set the remaining charge (0 to 100) of
+    the optional ``kt600`` ACPI battery.
 
 ERST
 

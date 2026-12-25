@@ -44,6 +44,14 @@ struct I8259CommonState {
     ISADevice parent_obj;
 
     uint8_t last_irr; /* edge detection */
+    /*
+     * IRQ0 edges that arrived before the previous PIT tick was
+     * acknowledged.  QEMU's timer callback can be delayed by host
+     * scheduling, bunching several PIT pulses together; the guest uses
+     * these edges to count time, so they are replayed one per
+     * acknowledge instead of being dropped by the edge detector.
+     */
+    uint8_t pit_tick_pending;
     uint8_t irr; /* interrupt request register */
     uint8_t imr; /* interrupt mask register */
     uint8_t isr; /* interrupt service register */

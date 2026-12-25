@@ -1399,12 +1399,18 @@ void qemu_display_register(QemuDisplay *ui)
 
 bool qemu_display_find_default(DisplayOptions *opts)
 {
+    /*
+     * Local kt600 fork: prefer the SDL backend when no -display is given.
+     * Upstream prefers GTK when both are built in; SDL presents via a
+     * fixed-interval timer, which is what this machine's runtime and docs
+     * are tuned for.  An explicit -display gtk still works.
+     */
     static DisplayType prio[] = {
-#if defined(CONFIG_GTK)
-        DISPLAY_TYPE_GTK,
-#endif
 #if defined(CONFIG_SDL)
         DISPLAY_TYPE_SDL,
+#endif
+#if defined(CONFIG_GTK)
+        DISPLAY_TYPE_GTK,
 #endif
 #if defined(CONFIG_COCOA)
         DISPLAY_TYPE_COCOA

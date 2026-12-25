@@ -89,6 +89,25 @@ config I440FX
     select SMBIOS_LEGACY
     select FW_CFG_DMA
 
+config KT600
+    bool
+    default y
+    depends on I386
+    imply E1000_PCI
+    imply RTL8139_PCI
+    imply VMPORT
+    imply VMMOUSE
+    select PC
+    select PC_PCI
+    select PC_ACPI
+    select PCI_I440FX
+    select VT82C686
+    select IDE_SII3114
+    select DIMM
+    select SMBIOS
+    select SMBIOS_LEGACY
+    select FW_CFG_DMA
+
 config ISAPC
     bool
     default y

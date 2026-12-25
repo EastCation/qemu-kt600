@@ -156,7 +156,19 @@ static void i8259_set_irq(void *opaque, int irq, int level)
         /* edge triggered */
         if (level) {
             if ((cs->last_irr & mask) == 0) {
-                cs->irr |= mask;
+                if (cs->irr & mask) {
+                    /*
+                     * The PIT raised IRQ0 again before the guest
+                     * acknowledged the previous tick.  Keep the missed
+                     * tick so it can be replayed after the acknowledge;
+                     * the guest's clock counts these edges.
+                     */
+                    if (cs->master && irq == 0 && cs->pit_tick_pending < 255) {
+                        cs->pit_tick_pending++;
+                    }
+                } else {
+                    cs->irr |= mask;
+                }
             }
             cs->last_irr |= mask;
         } else {
@@ -179,6 +191,10 @@ static void i8259_intack(I8259CommonState *cs, int irq)
     /* We don't clear a level sensitive interrupt here */
     if (!cs->ltim && !(cs->elcr & (1 << irq))) {
         cs->irr &= ~(1 << irq);
+        if (irq == 0 && cs->master && cs->pit_tick_pending) {
+            cs->pit_tick_pending--;
+            cs->irr |= (1 << irq);
+        }
     }
     i8259_update_irq(cs);
 }
@@ -416,6 +432,20 @@ static void i8259_realize(DeviceState *dev, Error **errp)
     qdev_init_gpio_in(dev, i8259_set_irq, 8);
 
     k->parent_realize(dev, errp);
+}
+
+void i8259_set_elcr(uint8_t master, uint8_t slave)
+{
+    I8259CommonState *pcs, *scs;
+
+    if (!isa_pic) {
+        return;
+    }
+
+    pcs = I8259_COMMON(&isa_pic->i8259[0]);
+    scs = I8259_COMMON(&isa_pic->i8259[1]);
+    pcs->elcr = master & pcs->elcr_mask;
+    scs->elcr = slave & scs->elcr_mask;
 }
 
 qemu_irq *i8259_init(ISABus *bus, qemu_irq parent_irq_in)

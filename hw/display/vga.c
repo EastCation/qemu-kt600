@@ -24,6 +24,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/units.h"
+#include "qemu/log.h"
 #include "system/reset.h"
 #include "system/ramblock.h"
 #include "qapi/error.h"
@@ -868,6 +869,27 @@ uint32_t vga_mem_readb(VGACommonState *s, hwaddr addr)
     return ret;
 }
 
+static void vga_debug_mem_write(VGACommonState *s, hwaddr offset,
+                                uint32_t value, uint32_t write_mask,
+                                uint32_t stored, unsigned size)
+{
+    if (!s->debug_mem) {
+        return;
+    }
+    s->debug_mem_writes++;
+    if (s->debug_mem_writes <= 128 || !(s->debug_mem_writes % 10000)) {
+        qemu_log_mask(LOG_UNIMP,
+                      "vga-mem[%" PRId64 "ns]: write#%" PRIu64
+                      " offset=0x%05" HWADDR_PRIx " size=%u"
+                      " value=0x%08x mask=0x%08x stored=0x%08x"
+                      " write-mode=%u gr6=0x%02x sr4=0x%02x\n",
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                      s->debug_mem_writes, offset, size, value, write_mask,
+                      stored, s->gr[VGA_GFX_MODE] & 3,
+                      s->gr[VGA_GFX_MISC], s->sr[VGA_SEQ_MEMORY_MODE]);
+    }
+}
+
 /* called for accesses between 0xa0000 and 0xc0000 */
 void vga_mem_writeb(VGACommonState *s, hwaddr addr, uint32_t val)
 {
@@ -947,6 +969,8 @@ void vga_mem_writeb(VGACommonState *s, hwaddr addr, uint32_t val)
     if (sr(s, VGA_SEQ_MEMORY_MODE) & VGA_SR04_CHN_4M) {
         if (mask) {
             s->vram_ptr[(addr << 2) | plane] = val;
+            vga_debug_mem_write(s, (addr << 2) | plane, val, 0xff,
+                                s->vram_ptr[(addr << 2) | plane], 1);
 #ifdef DEBUG_VGA_MEM
             printf("vga: chain4: [0x" HWADDR_FMT_plx "]\n", addr);
 #endif
@@ -1023,6 +1047,8 @@ do_write:
     ((uint32_t *)s->vram_ptr)[addr] =
         (((uint32_t *)s->vram_ptr)[addr] & ~write_mask) |
         (val & write_mask);
+    vga_debug_mem_write(s, addr << 2, val, write_mask,
+                        ((uint32_t *)s->vram_ptr)[addr], sizeof(uint32_t));
 #ifdef DEBUG_VGA_MEM
     printf("vga: latch: [0x" HWADDR_FMT_plx "] mask=0x%08x val=0x%08x\n",
            addr * 4, write_mask, val);

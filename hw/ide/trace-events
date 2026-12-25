@@ -130,3 +130,7 @@ handle_cmd_fis_dump(void *s, int port, const char *fis) "ahci(%p)[%d]: %s"
 # ahci-allwinner.c
 allwinner_ahci_mem_read(void *s, void *a, uint64_t addr, uint64_t val, unsigned size) "ahci(%p): read a=%p addr=0x%"PRIx64" val=0x%"PRIx64", size=%d"
 allwinner_ahci_mem_write(void *s, void *a, uint64_t addr, uint64_t val, unsigned size) "ahci(%p): write a=%p addr=0x%"PRIx64" val=0x%"PRIx64", size=%d"
+
+# via.c (VT6420 SATA)
+via_sata_scr_read(unsigned port, unsigned reg, uint64_t val) "SATA SCR port %u reg %u -> 0x%"PRIx64
+via_sata_scr_write(unsigned port, unsigned reg, uint64_t val) "SATA SCR port %u reg %u <- 0x%"PRIx64

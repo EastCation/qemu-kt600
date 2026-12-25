@@ -1646,6 +1646,7 @@ void ahci_realize(AHCIState *s, DeviceState *qdev, AddressSpace *as)
         AHCIDevice *ad = &s->dev[i];
 
         ide_bus_init(&ad->port, sizeof(ad->port), qdev, i, 1);
+        ad->port.is_sata = true;
         ide_bus_init_output_irq(&ad->port, irqs[i]);
 
         ad->hba = s;

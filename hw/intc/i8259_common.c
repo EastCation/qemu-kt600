@@ -48,6 +48,7 @@ void i8259_common_reset(I8259CommonState *cs)
     cs->special_fully_nested_mode = 0;
     cs->init4 = 0;
     cs->single_mode = 0;
+    cs->pit_tick_pending = 0;
     /* Note: ELCR and LTIM are not reset */
 }
 

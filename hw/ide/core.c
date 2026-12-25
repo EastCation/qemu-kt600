@@ -1210,6 +1210,7 @@ static void ide_cd_change_cb(void *opaque, bool load, Error **errp)
     IDEState *s = opaque;
     uint64_t nb_sectors;
 
+    ide_cdda_reset(s);
     s->tray_open = !load;
     blk_get_geometry(s->blk, &nb_sectors);
     s->nb_sectors = nb_sectors;
@@ -1368,6 +1369,10 @@ static void ide_reset(IDEState *s, IDEResetKind kind)
     if (s->pio_aiocb) {
         blk_aio_cancel(s->pio_aiocb);
         s->pio_aiocb = NULL;
+    }
+
+    if (s->drive_kind == IDE_CD) {
+        ide_cdda_reset(s);
     }
 
     if (kind == IDE_RESET_HARDWARE || s->reset_reverts) {
@@ -2636,6 +2641,10 @@ int ide_init_drive(IDEState *s, IDEDevice *dev, IDEDriveKind kind, Error **errp)
 
     s->blk = dev->conf.blk;
     s->drive_kind = kind;
+    if (kind == IDE_CD) {
+        s->cdda_audio_be = dev->audio_be;
+        ide_cdda_init(s);
+    }
 
     blk_get_geometry(s->blk, &nb_sectors);
     s->win2k_install_hack = dev->win2k_install_hack;
@@ -2664,33 +2673,57 @@ int ide_init_drive(IDEState *s, IDEDevice *dev, IDEDriveKind kind, Error **errp)
         }
         blk_set_dev_ops(s->blk, &ide_hd_block_ops, s);
     }
-    if (dev->serial) {
-        pstrcpy(s->drive_serial_str, sizeof(s->drive_serial_str), dev->serial);
-    } else {
-        snprintf(s->drive_serial_str, sizeof(s->drive_serial_str),
-                 "QM%05d", s->drive_serial);
-    }
-    if (dev->model) {
-        pstrcpy(s->drive_model_str, sizeof(s->drive_model_str), dev->model);
-    } else {
+    /*
+     * Default to the identity of real drives rather than QEMU's synthetic
+     * names.  The bus tells PATA and SATA ports apart, so a SATA disk is
+     * reported as a SATA model and a PATA disk as a PATA one.
+     */
+    if (!dev->serial) {
         switch (kind) {
         case IDE_CD:
-            strcpy(s->drive_model_str, "QEMU DVD-ROM");
+            dev->serial = g_strdup_printf("BENQ%08d", s->drive_serial);
             break;
         case IDE_CFATA:
-            strcpy(s->drive_model_str, "QEMU MICRODRIVE");
+            dev->serial = g_strdup_printf("QM%05d", s->drive_serial);
             break;
         default:
-            strcpy(s->drive_model_str, "QEMU HARDDISK");
+            dev->serial = s->bus->is_sata
+                ? g_strdup_printf("WD-WCC2E%07d", s->drive_serial)
+                : g_strdup_printf("5JV%05d", s->drive_serial);
             break;
         }
     }
-
-    if (dev->version) {
-        pstrcpy(s->version, sizeof(s->version), dev->version);
-    } else {
-        pstrcpy(s->version, sizeof(s->version), QEMU_HW_VERSION);
+    if (!dev->model) {
+        switch (kind) {
+        case IDE_CD:
+            dev->model = g_strdup("BENQ DVDROM DD185G");
+            break;
+        case IDE_CFATA:
+            dev->model = g_strdup("QEMU MICRODRIVE");
+            break;
+        default:
+            dev->model = g_strdup(s->bus->is_sata
+                                  ? "WDC WD5000AAKX-00ERMA0"
+                                  : "ST380011A");
+            break;
+        }
     }
+    if (!dev->version) {
+        switch (kind) {
+        case IDE_CD:
+            dev->version = g_strdup("GB33");
+            break;
+        case IDE_CFATA:
+            dev->version = g_strdup(QEMU_HW_VERSION);
+            break;
+        default:
+            dev->version = g_strdup(s->bus->is_sata ? "01.01A01" : "3.06");
+            break;
+        }
+    }
+    pstrcpy(s->drive_serial_str, sizeof(s->drive_serial_str), dev->serial);
+    pstrcpy(s->drive_model_str, sizeof(s->drive_model_str), dev->model);
+    pstrcpy(s->version, sizeof(s->version), dev->version);
 
     ide_reset(s, IDE_RESET_HARDWARE);
     blk_iostatus_enable(s->blk);

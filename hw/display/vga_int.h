@@ -140,6 +140,9 @@ typedef struct VGACommonState {
     bool big_endian_fb;
     bool default_endian_fb;
     bool global_vmstate;
+    /* Optional diagnostic for devices that need to audit legacy VGA writes. */
+    bool debug_mem;
+    uint64_t debug_mem_writes;
     /* hardware mouse cursor support */
     uint32_t invalidated_y_table[VGA_MAX_HEIGHT / 32];
     uint32_t hw_cursor_x;

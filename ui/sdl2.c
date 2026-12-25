@@ -56,7 +56,15 @@ static int absolute_enabled;
 static bool guest_cursor;
 static int guest_x, guest_y;
 static SDL_Cursor *guest_sprite;
+static QEMUCursor *guest_sprite_data;
+static QemuConsole *guest_sprite_console;
+static QemuConsole *absolute_input_console;
+static int absolute_input_x, absolute_input_y;
+static Uint32 absolute_input_time, guest_position_time;
+static int guest_hot_x, guest_hot_y;
 static Notifier mouse_mode_notifier;
+
+static void sdl_update_positioned_cursor(struct sdl2_console *scon);
 
 #define SDL2_REFRESH_INTERVAL_BUSY 10
 #define SDL2_MAX_IDLE_COUNT (2 * GUI_REFRESH_INTERVAL_DEFAULT \
@@ -330,6 +338,13 @@ static void sdl_send_mouse_event(struct sdl2_console *scon, int dx, int dy,
     }
 
     if (qemu_input_is_absolute(scon->dcl.con)) {
+        if (absolute_input_console != scon->dcl.con ||
+            absolute_input_x != x || absolute_input_y != y) {
+            absolute_input_time = SDL_GetTicks();
+        }
+        absolute_input_console = scon->dcl.con;
+        absolute_input_x = x;
+        absolute_input_y = y;
         qemu_input_queue_abs(scon->dcl.con, INPUT_AXIS_X,
                              x, 0, surface_width(scon->surface));
         qemu_input_queue_abs(scon->dcl.con, INPUT_AXIS_Y,
@@ -717,6 +732,8 @@ void sdl2_poll_events(struct sdl2_console *scon)
         }
     }
 
+    sdl_update_positioned_cursor(scon);
+
     if (idle) {
         if (scon->idle_counter < SDL2_MAX_IDLE_COUNT) {
             scon->idle_counter++;
@@ -752,13 +769,60 @@ static void sdl_mouse_warp(DisplayChangeListener *dcl,
     } else if (gui_grab) {
         sdl_hide_cursor(scon);
     }
+    if (guest_x != x || guest_y != y || guest_cursor != on) {
+        guest_position_time = SDL_GetTicks();
+    }
     guest_cursor = on;
     guest_x = x, guest_y = y;
 }
 
-static void sdl_mouse_define(DisplayChangeListener *dcl,
-                             QEMUCursor *c)
+static void sdl_update_positioned_cursor(struct sdl2_console *scon)
 {
+    SDL_Cursor *sprite;
+    int hot_x, hot_y;
+    Uint32 now = SDL_GetTicks();
+
+    if (!guest_sprite_data || !guest_sprite_data->hotspot_from_position ||
+        !guest_cursor || guest_sprite_console != scon->dcl.con ||
+        absolute_input_console != scon->dcl.con ||
+        SDL_GetMouseFocus() != scon->real_window ||
+        !qemu_input_is_absolute(scon->dcl.con) ||
+        now - absolute_input_time < 150 || now - guest_position_time < 100) {
+        return;
+    }
+
+    /* Wait for guest motion to settle before pairing input and sprite origin. */
+    hot_x = absolute_input_x - guest_x;
+    hot_y = absolute_input_y - guest_y;
+    if (hot_x < 0 || hot_x >= guest_sprite_data->width ||
+        hot_y < 0 || hot_y >= guest_sprite_data->height ||
+        (hot_x == guest_hot_x && hot_y == guest_hot_y)) {
+        return;
+    }
+    sprite = SDL_CreateColorCursor(guest_sprite_surface, hot_x, hot_y);
+    if (!sprite) {
+        return;
+    }
+    SDL_SetCursor(sprite);
+    SDL_FreeCursor(guest_sprite);
+    guest_sprite = sprite;
+    guest_hot_x = hot_x;
+    guest_hot_y = hot_y;
+}
+
+static void sdl_mouse_define(DisplayChangeListener *dcl,
+                              QEMUCursor *c)
+{
+    if (guest_sprite_data && guest_sprite_data->width == c->width &&
+        guest_sprite_data->height == c->height &&
+        guest_sprite_data->hot_x == c->hot_x &&
+        guest_sprite_data->hot_y == c->hot_y &&
+        guest_sprite_data->hotspot_from_position == c->hotspot_from_position &&
+        guest_sprite_console == dcl->con &&
+        !memcmp(guest_sprite_data->data, c->data,
+                (size_t)c->width * c->height * sizeof(c->data[0]))) {
+        return;
+    }
 
     if (guest_sprite) {
         SDL_FreeCursor(guest_sprite);
@@ -766,6 +830,17 @@ static void sdl_mouse_define(DisplayChangeListener *dcl,
 
     if (guest_sprite_surface) {
         SDL_FreeSurface(guest_sprite_surface);
+    }
+
+    cursor_unref(guest_sprite_data);
+    guest_sprite_data = cursor_ref(c);
+    guest_sprite_console = dcl->con;
+    if (c->hotspot_from_position) {
+        guest_hot_x = MIN(guest_hot_x, c->width - 1);
+        guest_hot_y = MIN(guest_hot_y, c->height - 1);
+    } else {
+        guest_hot_x = c->hot_x;
+        guest_hot_y = c->hot_y;
     }
 
     guest_sprite_surface =
@@ -777,7 +852,7 @@ static void sdl_mouse_define(DisplayChangeListener *dcl,
         return;
     }
     guest_sprite = SDL_CreateColorCursor(guest_sprite_surface,
-                                         c->hot_x, c->hot_y);
+                                          guest_hot_x, guest_hot_y);
     if (!guest_sprite) {
         fprintf(stderr, "Failed to make color cursor from %p\n", c);
         return;
@@ -808,6 +883,7 @@ static void sdl_cleanup(void)
 
     g_clear_pointer(&guest_sprite, SDL_FreeCursor);
     g_clear_pointer(&guest_sprite_surface, SDL_FreeSurface);
+    g_clear_pointer(&guest_sprite_data, cursor_unref);
     g_clear_pointer(&sdl_cursor_hidden, SDL_FreeCursor);
     SDL_QuitSubSystem(SDL_INIT_VIDEO);
 }

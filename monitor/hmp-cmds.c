@@ -42,6 +42,7 @@
 #include "system/system.h"
 #include "system/tcg.h"
 #include "disas/disas.h"
+#include "hw/acpi/battery.h"
 
 /* Please update hmp-commands.hx when adding or changing commands */
 #ifdef CONFIG_HMP
@@ -201,6 +202,41 @@ void hmp_cont(MonitorHMP *hmp, const QDict *qdict)
     hmp_handle_error(hmp, err);
 }
 
+static void hmp_change_battery(MonitorHMP *hmp, const char *target,
+                               Error **errp)
+{
+    BatteryStatus status;
+
+    if (!battery_get_status(&status)) {
+        error_setg(errp, "no battery device is present");
+        return;
+    }
+
+    if (!strcmp(target, "on")) {
+        battery_set_charging(true, errp);
+    } else if (!strcmp(target, "off")) {
+        battery_set_charging(false, errp);
+    } else {
+        unsigned int value;
+
+        if (!g_ascii_isdigit(*target) ||
+            qemu_strtoui(target, NULL, 10, &value) || value > 100) {
+            error_setg(errp, "battery: expected 'on', 'off' or a charge "
+                       "percentage between 0 and 100");
+            return;
+        }
+        battery_set_charge(value, errp);
+    }
+    if (*errp) {
+        return;
+    }
+
+    battery_get_status(&status);
+    monitor_hmp_printf(hmp, "battery: %u%%%s%s\n", status.charge,
+                       status.charging ? ", charging" : "",
+                       status.present ? "" : ", not present");
+}
+
 void hmp_change(MonitorHMP *hmp, const QDict *qdict)
 {
     const char *device = qdict_get_str(qdict, "device");
@@ -210,6 +246,9 @@ void hmp_change(MonitorHMP *hmp, const QDict *qdict)
     bool force = qdict_get_try_bool(qdict, "force", false);
     Error *err = NULL;
 
+    if (strcmp(device, "battery") == 0) {
+        hmp_change_battery(hmp, target, &err);
+    } else
 #ifdef CONFIG_VNC
     if (strcmp(device, "vnc") == 0) {
         hmp_change_vnc(hmp, device, target, arg, read_only, force, &err);

@@ -38,6 +38,11 @@ config PCSPK
     default y
     depends on I8254
 
+config MPU401
+    bool
+    default y
+    depends on ISA_BUS
+
 config PL041
     bool
 

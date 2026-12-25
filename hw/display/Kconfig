@@ -137,6 +137,14 @@ config ATI_VGA
     select BITBANG_I2C
     select DDC
 
+config RV350_VGA
+    bool
+    default y if PCI_DEVICES
+    depends on PCI
+    select VGA
+    select BITBANG_I2C
+    select DDC
+
 config MACFB
     bool
     select FRAMEBUFFER
@@ -158,3 +166,11 @@ config MAC_PVG_PCI
     bool
     depends on MAC_PVG && PCI
     default y if PCI_DEVICES
+
+config VOODOO3
+    bool
+    default y if PCI_DEVICES
+    depends on PCI
+    select BITBANG_I2C
+    select DDC
+    select VGA

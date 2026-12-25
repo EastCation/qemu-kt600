@@ -23,6 +23,7 @@
 #include "system/dma.h"
 #include "hw/core/qdev-properties.h"
 #include "hw/block/block.h"
+#include "qemu/audio.h"
 
 typedef struct IDEDevice IDEDevice;
 typedef struct IDEState IDEState;
@@ -140,6 +141,25 @@ struct IDEState {
     uint8_t *smart_selftest_data;
     /* AHCI */
     int ncq_queues;
+    /* CD-DA playback */
+    AudioBackend *cdda_audio_be;
+    SWVoiceOut *cdda_voice;
+    QEMUTimer *cdda_timer;
+    QemuMutex cdda_lock;
+    uint8_t *cdda_ring;
+    uint8_t *cdda_scratch;
+    size_t cdda_ring_size;
+    size_t cdda_ring_rpos;
+    size_t cdda_ring_wpos;
+    size_t cdda_ring_len;
+    int64_t cdda_start_lba;
+    int64_t cdda_end_lba;
+    int64_t cdda_next_lba;
+    int64_t cdda_played;       /* bytes consumed since playback started */
+    int64_t cdda_last_tick;    /* virtual ns of the last pacing tick */
+    int cdda_state;            /* 0 stopped, 1 playing, 2 paused */
+    bool cdda_raw;             /* pending READ CD transfer wants raw sectors */
+    bool cdda_stream_end;      /* all sectors for the range were fetched */
 };
 
 struct IDEDeviceClass {
@@ -165,6 +185,7 @@ struct IDEDevice {
      */
     uint16_t rotation_rate;
     bool win2k_install_hack;
+    AudioBackend *audio_be;
 };
 
 typedef struct IDEDrive {

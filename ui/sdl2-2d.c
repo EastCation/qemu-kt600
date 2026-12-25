@@ -90,6 +90,12 @@ void sdl2_2d_switch(DisplayChangeListener *dcl,
                              surface_height(new_surface));
 
     switch (surface_format(scon->surface)) {
+    case PIXMAN_LE_r8g8b8:
+        format = SDL_PIXELFORMAT_BGR24;
+        break;
+    case PIXMAN_BE_r8g8b8:
+        format = SDL_PIXELFORMAT_RGB24;
+        break;
     case PIXMAN_x1r5g5b5:
         format = SDL_PIXELFORMAT_ARGB1555;
         break;
