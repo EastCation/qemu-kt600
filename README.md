@@ -26,6 +26,7 @@
 | CD-DA 音频 CD（CUE/BIN、MDS/MDF） | ✅ 数据轨道可读；Windows Me 中 WMP7 数字播放、暂停/继续/停止已实测 |
 | 磁盘 / 光驱型号 | ✅ 默认报告真实 PATA/SATA/SCSI 型号与序列号，可用 `model=` 等覆盖 |
 | 串口 ×2 / 并口 / 软驱 | ✅ 已验证 |
+| 虚拟 ESC/P 打印机（默认 LPT1，输出 PDF） | ✅ 已验证 |
 | 拨号调制解调器（`hayes-modem`，内置 Slirp） | ✅ Windows 2000 拨 `0` 成功；Linux `pppd` 已验证 |
 | MPU-401 MIDI（`mpu401`，宿主 WinMM 输出） | ✅ 复位 / UART / running status / SysEx 已测，MIDI 消息已送达宿主设备 |
 | 3dfx Voodoo3 PCI（可选） | ✅ XP 安装界面 / VGA 文本 / UEFI GOP 已实测 |
@@ -52,6 +53,9 @@
 - **MIDI**：可选 Roland MPU-401（`mpu401`，UART 模式，I/O `0x330/0x331`、
   IRQ 5），MIDI 字节流转发到宿主机 WinMM 输出设备
 - **超级 I/O**：2× 串口、1× 并口、1× 软驱、PS/2 键鼠
+- **打印机**：虚拟 ESC/P 点阵打印机（默认启用，`-M kt600,printer=off`
+  关闭），挂载到默认 LPT1；文本、常用 ESC/P 命令与光栅图形渲染后经
+  zlib 压缩，写入 `./output/printer-<时间戳>.pdf`
 
 PIRQ[A-D] 默认路由为 `10:10:11:11`，使用外部 8259 + IOAPIC（`has-pic=false`）。
 
@@ -431,6 +435,15 @@ qemu-system-x86_64 -M kt600 -bios bios.bin -m 512 \
 - Linux：用 `pppd` 在该串口上执行 `ATDT0` 初始化即可，会得到
   `10.0.3.15 / 10.0.3.2`（已用 Alpine + pppd 2.5 验证）。
 - 调试：给设备加 `debug=true`，AT 命令和 LCP/IPCP 协商会打印到 stderr。
+
+### 虚拟打印机（默认启用）
+
+`-M kt600` 默认在 LPT1 挂一台虚拟 ESC/P 点阵打印机，用
+`-M kt600,printer=off` 可关闭。guest 写入 LPT1 的打印数据会在
+QEMU 当前目录生成 `./output/printer-<时间戳>.pdf`：文本按点阵
+字体渲染，支持 CR/LF/FF/TAB、常用 ESC/P 命令和光栅图形，每页经
+zlib 压缩写成标准 PDF；空闲或退出时自动写盘。只有使用默认 LPT1
+后端时才挂载，显式指定 `-parallel` 时不接管。
 
 ### 3dfx Voodoo3（可选）
 

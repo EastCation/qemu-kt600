@@ -1,3 +1,25 @@
+MoeRain C-KT600L × QEMU `kt600` v0.4.10
+========================================
+
+新增（v0.4.10）
+---------------
+
+- **新增虚拟 ESC/P 点阵打印机**（机器属性 `printer`，默认启用；
+  `-M kt600,printer=off` 关闭）：
+  - 挂载到默认并口 LPT1；guest 写入 LPT1 的打印数据会在 QEMU 当前
+    目录生成 `./output/printer-<时间戳>.pdf`。
+  - 文本按点阵字体渲染，支持 CR/LF/FF/TAB、常用 ESC/P 命令与光栅
+    图形；每页经 zlib 压缩后写成标准 PDF，空闲或退出时自动写盘。
+  - 新增 `qemu_parallel_is_default()`：只有使用默认 LPT1 后端时才
+    自动挂载，显式 `-parallel` 时不接管。
+- `qemu-kt600.patch` 更新：新增 `hw/i386/kt600-printer.c/h`；修改
+  `hw/i386/kt600.c`、`hw/i386/meson.build`（KT600 链接 zlib）、
+  `include/system/system.h` 与 `system/vl.c`（仅并口辅助函数，与
+  `qemu-voodoo3.patch` 对 `system/vl.c` 的改动互不冲突）。
+- `kt600-runtime-win64.zip` 待重新构建上传，以包含打印机支持。
+- `qemu-voodoo3.patch`、`seaawardbios-kt600.patch`、`bios.bin`、
+  `edk2-kt600-ia32.patch`、`OVMF-IA32.fd` 与 v0.4.9 相同。
+
 MoeRain C-KT600L × QEMU `kt600` v0.4.9
 ========================================
 
