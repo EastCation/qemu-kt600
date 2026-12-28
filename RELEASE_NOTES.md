@@ -1,3 +1,18 @@
+MoeRain C-KT600L × QEMU `kt600` v0.4.11-fx5600-experimental
+=======================================================
+
+实验性移植 FX5600（NV31），个人实验预发布：
+
+- Windows x64 ZIP Pack，保留 stdio monitor，提供 CPU 和宿主 Vulkan 渲染。
+- 实际 Longhorn 4074 Aero 中，用户确认鼠标正常、闪烁消失。
+- 修正纹理矩阵、M2MF 翻页，以及 Vulkan HOST_CACHED 内存选择。
+- NV31 qtest 在 CPU、RTX 4060 Laptop、Radeon 780M 上各 20/20。
+- 提供与实际验收 EXE 对应的源码快照、基于 `f210851c08` 的完整组合补丁、校验值和运行截图。
+- 固定功能光照、texgen、mipmap、完整裁剪、stencil 与部分命令仍未完成。
+
+运行说明见 [FX5600 说明](docs/fx5600-experimental-release.md)。含 AI 辅助实验代码，
+不是 QEMU 官方版本，不用于 QEMU 上游贡献；显卡 BIOS 与客户机系统不随包分发。
+
 MoeRain C-KT600L × QEMU `kt600` v0.4.10
 ========================================
 

@@ -1,0 +1,19 @@
+{
+  "version": "QEMU emulator version 11.1.93 (v11.2.0-rc3-1-g9f1af72cfb-dirty)\nCopyright (c) 2003-2026 Fabrice Bellard and the QEMU Project developers\n",
+  "qemu-img": "qemu-img version 11.1.93 (v11.2.0-rc3-dirty)\nCopyright (c) 2003-2026 Fabrice Bellard and the QEMU Project developers\n",
+  "cpu": {
+    "renderer": "CPU",
+    "stderr": ""
+  },
+  "vulkan": {
+    "renderer": "Vulkan: NVIDIA GeForce RTX 4060 Laptop GPU",
+    "stderr": ""
+  },
+  "sdl-vulkan": {
+    "renderer": "Vulkan: NVIDIA GeForce RTX 4060 Laptop GPU",
+    "stderr": ""
+  },
+  "manifest": "All files matched",
+  "archives": "ZIP integrity verified; no guest disks, ISOs, videos or proprietary VBIOS",
+  "patch": "No product-key pattern detected"
+}

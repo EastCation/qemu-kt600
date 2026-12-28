@@ -12,6 +12,17 @@
 
 ## 状态
 
+### 实验性移植 FX5600（NV31）
+
+新增 [FX5600 实验预发布](https://github.com/EastCation/qemu-kt600/releases/tag/v0.4.11-fx5600-experimental)：
+Windows x64 ZIP Pack、CPU / 宿主 Vulkan 渲染、对应源码快照与组合补丁。
+实际 Longhorn 4074 Aero 已由用户确认鼠标正常、任务栏及侧边栏闪烁消失。
+移植尚不完整；详见 [说明与运行方法](docs/fx5600-experimental-release.md)。
+
+![实验性 FX5600 在 Longhorn 4074 中运行 Aero](docs/images/longhorn4074-fx5600.png)
+
+### 原有平台验证
+
 | 项目 | 状态 |
 |------|------|
 | Windows XP SP3 安装 + 启动 | ✅ 已验证（中文版，PATA 主盘） |
