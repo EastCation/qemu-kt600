@@ -50,6 +50,8 @@
 #include "migration/register.h"
 #include "migration/vmstate.h"
 #include "migration/qemu-file-types.h"
+#include "migration/blocker.h"
+#include "pppoe.h"
 
 static int get_str_sep(char *buf, int buf_size, const char **pp, int sep)
 {
@@ -91,6 +93,8 @@ struct GuestFwd {
 
 typedef struct SlirpState {
     NetClientState nc;
+    PppoeState *pppoe;
+    Error *pppoe_blocker;
     QTAILQ_ENTRY(SlirpState) entry;
     Slirp *slirp;
     Notifier poll_notifier;
@@ -121,14 +125,36 @@ static ssize_t net_slirp_send_packet(const void *pkt, size_t pkt_len,
 {
     SlirpState *s = opaque;
 
+    if (s->pppoe) {
+        pppoe_output(s->pppoe, pkt, pkt_len);
+        return pkt_len;
+    }
     return qemu_send_packet(&s->nc, pkt, pkt_len);
+}
+
+static void net_pppoe_to_guest(void *opaque, const uint8_t *buf, size_t len)
+{
+    SlirpState *s = opaque;
+
+    qemu_send_packet(&s->nc, buf, len);
+}
+
+static void net_pppoe_to_slirp(void *opaque, const uint8_t *buf, size_t len)
+{
+    SlirpState *s = opaque;
+
+    slirp_input(s->slirp, buf, len);
 }
 
 static ssize_t net_slirp_receive(NetClientState *nc, const uint8_t *buf, size_t size)
 {
     SlirpState *s = DO_UPCAST(SlirpState, nc, nc);
 
-    slirp_input(s->slirp, buf, size);
+    if (s->pppoe) {
+        pppoe_input(s->pppoe, buf, size);
+    } else {
+        slirp_input(s->slirp, buf, size);
+    }
 
     return size;
 }
@@ -151,10 +177,12 @@ static void net_slirp_cleanup(NetClientState *nc)
 {
     SlirpState *s = DO_UPCAST(SlirpState, nc, nc);
 
+    migrate_del_blocker(&s->pppoe_blocker);
     g_slist_free_full(s->fwd, slirp_free_fwd);
     main_loop_poll_remove_notifier(&s->poll_notifier);
     unregister_savevm(NULL, "slirp", s->slirp);
     slirp_cleanup(s->slirp);
+    pppoe_free(s->pppoe);
     if (s->exit_notifier.notify) {
         qemu_remove_exit_notifier(&s->exit_notifier);
     }
@@ -164,6 +192,13 @@ static void net_slirp_cleanup(NetClientState *nc)
 
 static NetClientInfo net_slirp_info = {
     .type = NET_CLIENT_DRIVER_USER,
+    .size = sizeof(SlirpState),
+    .receive = net_slirp_receive,
+    .cleanup = net_slirp_cleanup,
+};
+
+static NetClientInfo net_pppoe_info = {
+    .type = NET_CLIENT_DRIVER_PPPOE,
     .size = sizeof(SlirpState),
     .receive = net_slirp_receive,
     .cleanup = net_slirp_cleanup,
@@ -433,6 +468,7 @@ static int net_slirp_init(NetClientState *peer, const char *model,
                           const char *smb_export, const char *vsmbserver,
                           const char **dnssearch, const char *vdomainname,
                           const char *tftp_server_name,
+                          const NetdevPppoeOptions *pppoe_opts,
                           Error **errp)
 {
     /* default settings according to historic slirp */
@@ -628,7 +664,8 @@ static int net_slirp_init(NetClientState *peer, const char *model,
         return -1;
     }
 
-    nc = qemu_new_net_client(&net_slirp_info, peer, model, name);
+    nc = qemu_new_net_client(pppoe_opts ? &net_pppoe_info : &net_slirp_info,
+                             peer, model, name);
 
     qemu_set_info_str(nc, "net=%s,restrict=%s", inet_ntoa(net),
                       restricted ? "on" : "off");
@@ -639,6 +676,10 @@ static int net_slirp_init(NetClientState *peer, const char *model,
          SLIRP_CHECK_VERSION(4, 9, 0) ? 6 :
          SLIRP_CHECK_VERSION(4, 7, 0) ? 4 : 1;
     cfg.restricted = restricted;
+    if (pppoe_opts) {
+        cfg.if_mtu = 1492;
+        cfg.if_mru = 1492;
+    }
     cfg.in_enabled = ipv4;
     cfg.vnetwork = net;
     cfg.vnetmask = mask;
@@ -692,6 +733,19 @@ static int net_slirp_init(NetClientState *peer, const char *model,
         }
     }
 #endif
+
+    if (pppoe_opts) {
+        s->pppoe = pppoe_new(pppoe_opts, net_pppoe_to_guest,
+                             net_pppoe_to_slirp, s, errp);
+        if (!s->pppoe) {
+            goto error;
+        }
+        error_setg(&s->pppoe_blocker,
+                   "PPPoE session migration is not supported");
+        if (migrate_add_blocker(&s->pppoe_blocker, errp) < 0) {
+            goto error;
+        }
+    }
 
     s->exit_notifier.notify = slirp_smb_exit;
     qemu_add_exit_notifier(&s->exit_notifier);
@@ -1290,18 +1344,16 @@ static const char **slirp_dnssearch(const NetdevUserDomainSuffixList *dnsname)
     return ret;
 }
 
-int net_init_slirp(const Netdev *netdev, const char *name,
-                   NetClientState *peer, Error **errp)
+static int net_init_slirp_common(const NetdevUserOptions *user,
+                                  const NetdevPppoeOptions *pppoe_opts,
+                                  const char *name, NetClientState *peer,
+                                  Error **errp)
 {
     struct slirp_config_str *config;
     char *vnet;
     int ret;
-    const NetdevUserOptions *user;
     const char **dnssearch;
     bool ipv4 = true, ipv6 = true;
-
-    assert(netdev->type == NET_CLIENT_DRIVER_USER);
-    user = &netdev->u.user;
 
     if ((user->has_ipv6 && user->ipv6 && !user->has_ipv4) ||
         (user->has_ipv4 && !user->ipv4)) {
@@ -1323,14 +1375,15 @@ int net_init_slirp(const Netdev *netdev, const char *name,
     net_init_slirp_configs_host(user->hostfwd);
     net_init_slirp_configs_guest(user->guestfwd);
 
-    ret = net_slirp_init(peer, "user", name, user->q_restrict,
+    ret = net_slirp_init(peer, pppoe_opts ? "pppoe" : "user", name,
+                         user->q_restrict,
                          ipv4, vnet, user->host,
                          ipv6, user->ipv6_prefix, user->ipv6_prefixlen,
                          user->ipv6_host, user->hostname, user->tftp,
                          user->bootfile, user->dhcpstart,
                          user->dns, user->ipv6_dns, user->smb,
                          user->smbserver, dnssearch, user->domainname,
-                         user->tftp_server_name, errp);
+                         user->tftp_server_name, pppoe_opts, errp);
 
     while (slirp_configs) {
         config = slirp_configs;
@@ -1342,4 +1395,20 @@ int net_init_slirp(const Netdev *netdev, const char *name,
     g_free(dnssearch);
 
     return ret;
+}
+
+int net_init_slirp(const Netdev *netdev, const char *name,
+                   NetClientState *peer, Error **errp)
+{
+    assert(netdev->type == NET_CLIENT_DRIVER_USER);
+    return net_init_slirp_common(&netdev->u.user, NULL, name, peer, errp);
+}
+
+int net_init_pppoe(const Netdev *netdev, const char *name,
+                   NetClientState *peer, Error **errp)
+{
+    const NetdevUserOptions user = { .has_ipv6 = true, .ipv6 = false };
+
+    assert(netdev->type == NET_CLIENT_DRIVER_PPPOE);
+    return net_init_slirp_common(&user, &netdev->u.pppoe, name, peer, errp);
 }

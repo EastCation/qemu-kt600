@@ -2998,6 +2998,10 @@ DEF("netdev", HAS_ARG, QEMU_OPTION_netdev,
     "                'param' allows to pass any option defined by passt(1)\n"
 #endif
 #ifdef CONFIG_SLIRP
+    "-netdev pppoe,id=str[,username=user,password=pass][,config=file]\n"
+    "         [,ac-name=name][,service-name=name]\n"
+    "                simulate an IPv4 PPPoE ISP using user mode networking;\n"
+    "                accept any PAP credentials unless a pair is configured\n"
     "-netdev user,id=str[,ipv4=on|off][,net=addr[/mask]][,host=addr]\n"
     "         [,ipv6=on|off][,ipv6-net=addr[/int]][,ipv6-host=addr]\n"
     "         [,restrict=on|off][,hostname=host][,dhcpstart=addr]\n"
@@ -3161,7 +3165,7 @@ DEF("nic", HAS_ARG, QEMU_OPTION_nic,
     "passt|"
 #endif
 #ifdef CONFIG_SLIRP
-    "user|"
+    "user|pppoe|"
 #endif
 #ifdef __linux__
     "l2tpv3|"
@@ -3196,7 +3200,7 @@ DEF("net", HAS_ARG, QEMU_OPTION_net,
     "passt|"
 #endif
 #ifdef CONFIG_SLIRP
-    "user|"
+    "user|pppoe|"
 #endif
     "tap|"
     "bridge|"
@@ -3216,7 +3220,7 @@ DEF("net", HAS_ARG, QEMU_OPTION_net,
     "                old way to initialize a host network interface\n"
     "                (use the -netdev option if possible instead)\n", QEMU_ARCH_ALL)
 SRST
-``-nic [tap|passt|bridge|user|l2tpv3|vde|netmap|af-xdp|vhost-user|socket][,...][,mac=macaddr][,model=mn]``
+``-nic [tap|passt|bridge|user|pppoe|l2tpv3|vde|netmap|af-xdp|vhost-user|socket][,...][,mac=macaddr][,model=mn]``
     This option is a shortcut for configuring both the on-board
     (default) guest NIC hardware and the host network backend in one go.
     The host backend options are the same as with the corresponding
@@ -3360,6 +3364,19 @@ SRST
     .. parsed-literal::
 
         |qemu_system| -nic passt,param=--trace,param=--log=trace.log
+
+``-netdev pppoe,id=id[,username=user,password=pass][,config=file][,ac-name=name][,service-name=name]``
+    Simulate a single-session IPv4 PPPoE ISP using libslirp for host
+    networking. Guests dial a PPPoE connection with PAP authentication.
+    With no credentials configured, any user name and password are
+    accepted. Otherwise both must match the configured pair.
+
+    ``config=file`` reads these options from a UTF-8 INI file with a
+    ``[pppoe]`` section. Command-line options override the file.
+    The default access concentrator name is ``QEMU ISP`` and the default
+    service name is empty. The guest receives address ``10.0.2.15``,
+    peer address ``10.0.2.2`` and DNS server ``10.0.2.3``. MTU is 1492.
+    IPv6, CHAP, PPP compression, migration and snapshots are not supported.
 
 ``-netdev user,id=id[,option][,option][,...]``
     Configure user mode host network backend which requires no
@@ -4081,7 +4098,7 @@ SRST
     Use ``-net nic,model=help`` for a list of available devices for your
     target.
 
-``-net user|passt|tap|bridge|socket|l2tpv3|vde[,...][,name=name]``
+``-net user|pppoe|passt|tap|bridge|socket|l2tpv3|vde[,...][,name=name]``
     Configure a host network backend (with the options corresponding to
     the same ``-netdev`` option) and connect it to the emulated hub 0
     (the default hub). Use name to specify the name of the hub port.

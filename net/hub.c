@@ -301,6 +301,7 @@ void net_hub_check_clients(void)
 #endif
 #ifdef CONFIG_SLIRP
             case NET_CLIENT_DRIVER_USER:
+            case NET_CLIENT_DRIVER_PPPOE:
 #endif
             case NET_CLIENT_DRIVER_TAP:
             case NET_CLIENT_DRIVER_SOCKET:

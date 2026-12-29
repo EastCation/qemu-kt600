@@ -382,6 +382,27 @@
     '*tftp-server-name': 'str' } }
 
 ##
+# @NetdevPppoeOptions:
+#
+# @username: required PAP user name; omit both credentials to accept
+#     any user name and password
+#
+# @password: required PAP password
+#
+# @config: INI file containing a [pppoe] section; command-line values
+#     override it
+#
+# @ac-name: access concentrator name (default: QEMU ISP)
+#
+# @service-name: advertised service name (default: empty)
+#
+# Since: 11.2
+##
+{ 'struct': 'NetdevPppoeOptions',
+  'data': { '*username': 'str', '*password': 'str', '*config': 'str',
+            '*ac-name': 'str', '*service-name': 'str' } }
+
+##
 # @NetdevTapOptions:
 #     Used to configure a host TAP network interface backend.
 #
@@ -936,11 +957,14 @@
 #
 # @passt: since 10.1
 #
+# @pppoe: simulated IPv4 ISP with PAP authentication (since 11.2)
+#
 # Since: 2.7
 ##
 { 'enum': 'NetClientDriver',
   'data': [ 'none', 'nic',
             { 'name': 'user', 'if': 'CONFIG_SLIRP' },
+            { 'name': 'pppoe', 'if': 'CONFIG_SLIRP' },
             'tap', 'l2tpv3', 'socket', 'stream', 'dgram',
             { 'name': 'vde', 'if': 'CONFIG_VDE' },
             'bridge', 'hubport',
@@ -970,6 +994,8 @@
     'passt':    { 'type': 'NetdevPasstOptions',
                   'if': 'CONFIG_PASST' },
     'user':     { 'type': 'NetdevUserOptions',
+                  'if': 'CONFIG_SLIRP' },
+    'pppoe':    { 'type': 'NetdevPppoeOptions',
                   'if': 'CONFIG_SLIRP' },
     'tap':      'NetdevTapOptions',
     'l2tpv3':   'NetdevL2TPv3Options',

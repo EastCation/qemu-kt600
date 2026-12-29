@@ -35,6 +35,8 @@ int net_init_passt(const Netdev *netdev, const char *name,
 #endif
 #ifdef CONFIG_SLIRP
 int net_init_slirp(const Netdev *netdev, const char *name,
+                    NetClientState *peer, Error **errp);
+int net_init_pppoe(const Netdev *netdev, const char *name,
                    NetClientState *peer, Error **errp);
 #endif
 
