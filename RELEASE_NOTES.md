@@ -1,3 +1,15 @@
+未发布：PPPoE 模拟 ISP 可选补丁
+================================
+
+- 新增 `patches/qemu-pppoe-isp.patch`，通过 `-net pppoe` 或
+  `-netdev pppoe,id=isp` 提供单会话 IPv4 PPPoE 模拟 ISP。
+- 默认接受任意 PAP 账号密码；可通过命令行或 INI 配置指定校验凭据。
+- 支持 LCP/IPCP、IP 与 DNS 分配、重拨和 libslirp 网络转发。
+- Windows 构建及 10 项协议/TCP/UDP 转发测试通过；实际 Windows
+  客户机拨号尚未验证。仅提供源码补丁，现有发行包未更新。
+- 使用方法、应用顺序及限制见 [PPPoE 说明](docs/pppoe-isp.zh-CN.md)。
+- 含 AI 辅助生成的实验代码，不得作为 QEMU 上游贡献提交。
+
 MoeRain C-KT600L × QEMU `kt600` v0.4.11-fx5600-experimental
 =======================================================
 

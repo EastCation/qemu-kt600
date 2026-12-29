@@ -12,6 +12,15 @@
 
 ## 状态
 
+### PPPoE 模拟 ISP（可选补丁）
+
+新增 [`patches/qemu-pppoe-isp.patch`](patches/qemu-pppoe-isp.patch)：
+使用 `-net pppoe` 模拟 ISP，让虚拟机内的 PPPoE 宽带连接通过宿主机上网。
+默认接受任意账号密码，也支持命令行或 INI 配置文件指定 PAP 凭据。
+Windows 构建和 10 项协议/本机 TCP、UDP 转发测试已通过；尚未验证实际
+Windows 客户机拨号。现有发行包不包含此功能，需要应用补丁后重新构建。
+使用方法和限制见 [PPPoE 说明](docs/pppoe-isp.zh-CN.md)。
+
 ### 实验性移植 FX5600（NV31）
 
 新增 [FX5600 实验预发布](https://github.com/EastCation/qemu-kt600/releases/tag/v0.4.11-fx5600-experimental)：
@@ -115,6 +124,8 @@ git checkout f210851c08
 git apply /path/to/patches/qemu-kt600.patch
 # 可选：3dfx Voodoo3 / Banshee PCI 显卡（GPL-2.0-or-later，移植自 86Box）
 git apply /path/to/patches/qemu-voodoo3.patch
+# 可选：PPPoE 模拟 ISP（需要 libslirp）
+git apply /path/to/patches/qemu-pppoe-isp.patch
 
 mkdir build && cd build
 ../configure --target-list=x86_64-softmmu --disable-docs --disable-werror

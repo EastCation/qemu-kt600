@@ -1,0 +1,1454 @@
+diff --git a/docs/pppoe-isp.zh-CN.md b/docs/pppoe-isp.zh-CN.md
+new file mode 100644
+index 0000000000..7d61046118
+--- /dev/null
++++ b/docs/pppoe-isp.zh-CN.md
+@@ -0,0 +1,71 @@
++<!--
++SPDX-License-Identifier: GPL-2.0-or-later
++-->
++# PPPoE 模拟 ISP（实验功能）
++
++此后端让虚拟机内的 PPPoE 宽带连接拨入 QEMU，再通过宿主机的网络访问互联网。
++需要编译时启用 libslirp，无需 TAP 网卡或真实运营商线路。
++
++## 任意账号密码
++
++在现有启动参数中，把 `-net user` 换成：
++
++```text
++-net nic,model=rtl8139 -net pppoe
++```
++
++如果已经通过 `-net nic` 配置网卡，只替换网络后端，不要重复添加网卡。
++也可以使用：
++
++```text
++-netdev pppoe,id=isp -device rtl8139,netdev=isp
++```
++
++虚拟机内创建 PPPoE 宽带连接，账号密码随意填写；IP 和 DNS 选择自动获取。
++认证方式选择 PAP（Windows 中通常称为“未加密的密码”）。不支持仅允许
++CHAP、MS-CHAP 或 MS-CHAPv2 的客户端配置。
++
++## 指定账号密码
++
++```text
++-net pppoe,username=test,password=123456
++```
++
++设置后只接受完全匹配的账号和密码，区分大小写。两项必须一起配置；都不配置时
++接受任意账号密码。也可以使用 UTF-8 INI 配置文件，例如 `isp.ini`：
++
++```ini
++[pppoe]
++username=test
++password=123456
++ac-name=QEMU ISP
++service-name=
++```
++
++```text
++-net pppoe,config=isp.ini
++```
++
++命令行上的同名参数覆盖文件值。`ac-name` 是接入集中器名称；`service-name`
++为空时接受客户端的空服务名，非空时也接受客户端指定该服务名。
++配置文件在后端创建时读取，修改后需要重新启动。凭据按明文保存。
++
++## 范围
++
++- 每个后端支持一个 PPPoE 会话，可断开后重新拨号。
++- 支持 PPPoE 发现、LCP、PAP、IPCP 和 IPv4；MTU 为 1492。
++- 虚拟机地址固定为 `10.0.2.15`，对端为 `10.0.2.2`，DNS 为 `10.0.2.3`。
++- 网络访问能力和限制与 libslirp 用户网络一致；不支持 IPv6、PPP 压缩或多链路。
++- 此后端暂不支持迁移或保存虚拟机快照。
++- 此功能是该 fork 的实验实现；AI 生成内容不能作为 QEMU 上游贡献提交。
++
++## 验证
++
++无需启动虚拟机系统即可运行协议与转发测试：
++
++```text
++python tests/functional/pppoe-isp.py build/qemu-system-x86_64.exe -v
++```
++
++测试覆盖拨号、认证成功与失败、配置覆盖、重拨、协商重传和 TCP/UDP 转发。
++转发测试使用本机监听服务，不依赖外网；运行时需能加载 QEMU 所需的 DLL。
+diff --git a/net/clients.h b/net/clients.h
+index e786ab4203..a6e8802e54 100644
+--- a/net/clients.h
++++ b/net/clients.h
+@@ -35,6 +35,8 @@ int net_init_passt(const Netdev *netdev, const char *name,
+ #endif
+ #ifdef CONFIG_SLIRP
+ int net_init_slirp(const Netdev *netdev, const char *name,
++                    NetClientState *peer, Error **errp);
++int net_init_pppoe(const Netdev *netdev, const char *name,
+                    NetClientState *peer, Error **errp);
+ #endif
+ 
+diff --git a/net/hub.c b/net/hub.c
+index 1d1710a198..93fedeeea3 100644
+--- a/net/hub.c
++++ b/net/hub.c
+@@ -301,6 +301,7 @@ void net_hub_check_clients(void)
+ #endif
+ #ifdef CONFIG_SLIRP
+             case NET_CLIENT_DRIVER_USER:
++            case NET_CLIENT_DRIVER_PPPOE:
+ #endif
+             case NET_CLIENT_DRIVER_TAP:
+             case NET_CLIENT_DRIVER_SOCKET:
+diff --git a/net/meson.build b/net/meson.build
+index 5bb76d1364..a867c8297d 100644
+--- a/net/meson.build
++++ b/net/meson.build
+@@ -39,7 +39,7 @@ endif
+ if enable_passt
+   system_ss.add(files('passt.c'))
+ endif
+-system_ss.add(when: slirp, if_true: files('slirp.c'))
++system_ss.add(when: slirp, if_true: files('slirp.c', 'pppoe.c'))
+ system_ss.add(when: vde, if_true: files('vde.c'))
+ if have_netmap
+   system_ss.add(files('netmap.c'))
+diff --git a/net/net.c b/net/net.c
+index 7c7fb4bd30..b44cf903a5 100644
+--- a/net/net.c
++++ b/net/net.c
+@@ -1315,6 +1315,7 @@ static int (* const net_client_init_fun[NET_CLIENT_DRIVER__MAX])(
+ #endif
+ #ifdef CONFIG_SLIRP
+         [NET_CLIENT_DRIVER_USER]      = net_init_slirp,
++        [NET_CLIENT_DRIVER_PPPOE]     = net_init_pppoe,
+ #endif
+         [NET_CLIENT_DRIVER_TAP]       = net_init_tap,
+         [NET_CLIENT_DRIVER_SOCKET]    = net_init_socket,
+diff --git a/net/pppoe.c b/net/pppoe.c
+new file mode 100644
+index 0000000000..3ef9fcccad
+--- /dev/null
++++ b/net/pppoe.c
+@@ -0,0 +1,636 @@
++/*
++ * Experimental single-session PPPoE access concentrator.
++ * SPDX-License-Identifier: GPL-2.0-or-later
++ */
++#include "qemu/osdep.h"
++#include "qemu/bswap.h"
++#include "qemu/main-loop.h"
++#include "qemu/timer.h"
++#include "qapi/error.h"
++#include "pppoe.h"
++
++#define PPPOE_MTU 1492
++#define ETH_DISC 0x8863
++#define ETH_SESS 0x8864
++#define PPP_IP   0x0021
++#define PPP_IPCP 0x8021
++#define PPP_LCP  0xc021
++#define PPP_PAP  0xc023
++#define ISP_IP   0x0a000202
++#define GUEST_IP 0x0a00020f
++#define DNS_IP   0x0a000203
++
++static const uint8_t isp_mac[6] = { 0x52, 0x55, 0x0a, 0, 2, 2 };
++
++struct PppoeState {
++    PppoeSend to_guest;
++    PppoeSend to_slirp;
++    void *opaque;
++    char *username;
++    char *password;
++    char *ac_name;
++    char *service_name;
++    uint8_t peer[6];
++    uint16_t session;
++    uint16_t serial;
++    uint16_t peer_mru;
++    uint8_t id;
++    uint8_t lcp_id;
++    uint8_t ipcp_id;
++    uint8_t lcp[14];
++    uint8_t ipcp[6];
++    uint8_t peer_lcp[PPPOE_MTU];
++    size_t peer_lcp_len;
++    uint8_t peer_lcp_id;
++    bool lcp_ack;
++    bool peer_lcp_ack;
++    bool authenticated;
++    bool ipcp_started;
++    bool ipcp_ack;
++    bool peer_ipcp_ack;
++    unsigned retries;
++    QEMUTimer *timer;
++    QEMUBH *arp_bh;
++};
++
++static bool lcp_open(PppoeState *s)
++{
++    return s->lcp_ack && s->peer_lcp_ack;
++}
++
++static bool ip_open(PppoeState *s)
++{
++    return lcp_open(s) && s->authenticated &&
++           s->ipcp_ack && s->peer_ipcp_ack;
++}
++
++static void pppoe_reset(PppoeState *s)
++{
++    timer_del(s->timer);
++    qemu_bh_cancel(s->arp_bh);
++    s->session = 0;
++    s->lcp_ack = s->peer_lcp_ack = false;
++    s->peer_lcp_len = 0;
++    s->authenticated = false;
++    s->ipcp_started = s->ipcp_ack = s->peer_ipcp_ack = false;
++    s->peer_mru = PPPOE_MTU;
++    s->retries = 0;
++}
++
++static void pppoe_frame(PppoeState *s, uint16_t type, uint8_t code,
++                         uint16_t session, const uint8_t *data, size_t len)
++{
++    uint8_t frame[1514] = { 0 };
++
++    if (len > sizeof(frame) - 20) {
++        return;
++    }
++    memcpy(frame, s->peer, 6);
++    memcpy(frame + 6, isp_mac, 6);
++    stw_be_p(frame + 12, type);
++    frame[14] = 0x11;
++    frame[15] = code;
++    stw_be_p(frame + 16, session);
++    stw_be_p(frame + 18, len);
++    if (len) {
++        memcpy(frame + 20, data, len);
++    }
++    s->to_guest(s->opaque, frame, MAX(len + 20, 60));
++}
++
++static void pppoe_ppp(PppoeState *s, uint16_t protocol,
++                       const uint8_t *data, size_t len)
++{
++    uint8_t packet[PPPOE_MTU + 2];
++
++    if (len > s->peer_mru || len > PPPOE_MTU) {
++        return;
++    }
++    stw_be_p(packet, protocol);
++    memcpy(packet + 2, data, len);
++    pppoe_frame(s, ETH_SESS, 0, s->session, packet, len + 2);
++}
++
++static void pppoe_control(PppoeState *s, uint16_t protocol,
++                           uint8_t code, uint8_t id,
++                           const uint8_t *data, size_t len)
++{
++    uint8_t packet[PPPOE_MTU];
++
++    if (len > sizeof(packet) - 4) {
++        return;
++    }
++    packet[0] = code;
++    packet[1] = id;
++    stw_be_p(packet + 2, len + 4);
++    if (len) {
++        memcpy(packet + 4, data, len);
++    }
++    pppoe_ppp(s, protocol, packet, len + 4);
++}
++
++static void pppoe_arm(PppoeState *s)
++{
++    timer_mod(s->timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + 3000);
++}
++
++static void pppoe_retry(void *opaque)
++{
++    PppoeState *s = opaque;
++
++    if (!s->session || ip_open(s)) {
++        return;
++    }
++    if (++s->retries > 10) {
++        pppoe_frame(s, ETH_DISC, 0xa7, s->session, NULL, 0);
++        pppoe_reset(s);
++        return;
++    }
++    if (!s->lcp_ack) {
++        pppoe_control(s, PPP_LCP, 1, s->lcp_id, s->lcp, sizeof(s->lcp));
++    } else if (s->ipcp_started && !s->ipcp_ack) {
++        pppoe_control(s, PPP_IPCP, 1, s->ipcp_id, s->ipcp,
++                      sizeof(s->ipcp));
++    }
++    pppoe_arm(s);
++}
++
++/* Keep libslirp's Ethernet neighbour cache populated for the PPP peer. */
++static void pppoe_arp(void *opaque)
++{
++    PppoeState *s = opaque;
++    uint8_t frame[42] = { 0 };
++
++    if (!ip_open(s)) {
++        return;
++    }
++    memcpy(frame, isp_mac, 6);
++    memcpy(frame + 6, s->peer, 6);
++    stw_be_p(frame + 12, 0x0806);
++    stw_be_p(frame + 14, 1);
++    stw_be_p(frame + 16, 0x0800);
++    frame[18] = 6;
++    frame[19] = 4;
++    stw_be_p(frame + 20, 2);
++    memcpy(frame + 22, s->peer, 6);
++    stl_be_p(frame + 28, GUEST_IP);
++    memcpy(frame + 32, isp_mac, 6);
++    stl_be_p(frame + 38, ISP_IP);
++    s->to_slirp(s->opaque, frame, sizeof(frame));
++}
++
++static void pppoe_start_ipcp(PppoeState *s)
++{
++    if (!lcp_open(s) || !s->authenticated || s->ipcp_started) {
++        return;
++    }
++    s->ipcp_started = true;
++    s->ipcp_id = ++s->id;
++    s->ipcp[0] = 3;
++    s->ipcp[1] = 6;
++    stl_be_p(s->ipcp + 2, ISP_IP);
++    s->retries = 0;
++    pppoe_arm(s);
++    pppoe_control(s, PPP_IPCP, 1, s->ipcp_id, s->ipcp, sizeof(s->ipcp));
++}
++
++static void pppoe_configure(PppoeState *s, uint16_t protocol, uint8_t id,
++                            const uint8_t *data, size_t len)
++{
++    uint8_t nak[PPPOE_MTU + 6], reject[PPPOE_MTU];
++    size_t off, n = 0, r = 0;
++    bool have_ip = false;
++    bool restart = false;
++    uint16_t mru = PPPOE_MTU;
++
++    if (protocol == PPP_LCP && s->peer_lcp_ack &&
++        (id != s->peer_lcp_id || len != s->peer_lcp_len ||
++         memcmp(data, s->peer_lcp, len))) {
++        s->lcp_ack = s->peer_lcp_ack = false;
++        s->authenticated = false;
++        s->ipcp_started = s->ipcp_ack = s->peer_ipcp_ack = false;
++        s->lcp_id = ++s->id;
++        restart = true;
++    } else if (protocol == PPP_IPCP) {
++        s->peer_ipcp_ack = false;
++    }
++    if (!ip_open(s)) {
++        s->retries = 0;
++        pppoe_arm(s);
++    }
++    for (off = 0; off < len;) {
++        const uint8_t *opt = data + off;
++        size_t olen;
++        uint32_t desired = 0;
++        bool supported = false;
++
++        if (len - off < 2 || opt[1] < 2 || opt[1] > len - off) {
++            return;
++        }
++        olen = opt[1];
++        if (protocol == PPP_LCP) {
++            if (opt[0] == 1 && olen == 4) {
++                uint16_t offered = lduw_be_p(opt + 2);
++
++                supported = true;
++                if (offered != PPPOE_MTU) {
++                    memcpy(nak + n, opt, olen);
++                    stw_be_p(nak + n + 2, PPPOE_MTU);
++                    n += olen;
++                } else {
++                    mru = offered;
++                }
++            } else if (opt[0] == 5 && olen == 6) {
++                supported = true;
++            }
++        } else if (olen == 6) {
++            if (opt[0] == 3) {
++                desired = GUEST_IP;
++                have_ip = true;
++            } else if (opt[0] == 129 || opt[0] == 131) {
++                desired = DNS_IP;
++            }
++            supported = desired != 0;
++            if (supported && ldl_be_p(opt + 2) != desired) {
++                memcpy(nak + n, opt, olen);
++                stl_be_p(nak + n + 2, desired);
++                n += olen;
++            }
++        }
++        if (!supported) {
++            memcpy(reject + r, opt, olen);
++            r += olen;
++        }
++        off += olen;
++    }
++    if (protocol == PPP_IPCP && !have_ip) {
++        nak[n++] = 3;
++        nak[n++] = 6;
++        stl_be_p(nak + n, GUEST_IP);
++        n += 4;
++    }
++    if (r) {
++        pppoe_control(s, protocol, 4, id, reject, r);
++    } else if (n) {
++        pppoe_control(s, protocol, 3, id, nak, n);
++    } else {
++        if (protocol == PPP_LCP) {
++            s->peer_mru = mru;
++            s->peer_lcp_ack = true;
++            s->peer_lcp_id = id;
++            s->peer_lcp_len = len;
++            memcpy(s->peer_lcp, data, len);
++        } else {
++            s->peer_ipcp_ack = true;
++        }
++        pppoe_control(s, protocol, 2, id, data, len);
++        if (ip_open(s)) {
++            timer_del(s->timer);
++            qemu_bh_schedule(s->arp_bh);
++        }
++    }
++    if (restart) {
++        pppoe_control(s, PPP_LCP, 1, s->lcp_id, s->lcp, sizeof(s->lcp));
++    }
++}
++
++static void pppoe_pap(PppoeState *s, uint8_t id,
++                       const uint8_t *data, size_t len)
++{
++    size_t ulen, plen;
++    bool accepted;
++    static const uint8_t ok[] = { 2, 'O', 'K' };
++    static const uint8_t denied[] = { 6, 'D', 'e', 'n', 'i', 'e', 'd' };
++
++    if (!len || !lcp_open(s)) {
++        return;
++    }
++    ulen = data[0];
++    if (len < ulen + 2) {
++        return;
++    }
++    plen = data[ulen + 1];
++    if (len != ulen + plen + 2) {
++        return;
++    }
++    accepted = !s->username ||
++        (strlen(s->username) == ulen && strlen(s->password) == plen &&
++         !memcmp(s->username, data + 1, ulen) &&
++         !memcmp(s->password, data + ulen + 2, plen));
++    if (accepted) {
++        s->authenticated = true;
++        pppoe_control(s, PPP_PAP, 2, id, ok, sizeof(ok));
++        pppoe_start_ipcp(s);
++    } else {
++        pppoe_control(s, PPP_PAP, 3, id, denied, sizeof(denied));
++        pppoe_frame(s, ETH_DISC, 0xa7, s->session, NULL, 0);
++        pppoe_reset(s);
++    }
++}
++
++static void pppoe_cp(PppoeState *s, uint16_t protocol,
++                      const uint8_t *data, size_t len)
++{
++    uint8_t code, id;
++    size_t clen;
++
++    if (len < 4) {
++        return;
++    }
++    clen = lduw_be_p(data + 2);
++    if (clen < 4 || clen > len) {
++        return;
++    }
++    code = data[0];
++    id = data[1];
++    data += 4;
++    len = clen - 4;
++    if (protocol == PPP_PAP) {
++        if (code == 1) {
++            pppoe_pap(s, id, data, len);
++        }
++        return;
++    }
++    if (protocol == PPP_IPCP && !s->ipcp_started) {
++        return;
++    }
++    switch (code) {
++    case 1: /* Configure-Request */
++        pppoe_configure(s, protocol, id, data, len);
++        break;
++    case 2: /* Only an exact response acknowledges our current request. */
++        if (protocol == PPP_LCP && id == s->lcp_id &&
++            len == sizeof(s->lcp) && !memcmp(data, s->lcp, len)) {
++            s->lcp_ack = true;
++        } else if (protocol == PPP_IPCP && id == s->ipcp_id &&
++                   len == sizeof(s->ipcp) && !memcmp(data, s->ipcp, len)) {
++            s->ipcp_ack = true;
++            if (ip_open(s)) {
++                timer_del(s->timer);
++                qemu_bh_schedule(s->arp_bh);
++            }
++        }
++        break;
++    case 5: /* Terminate-Request */
++        pppoe_control(s, protocol, 6, id, data, len);
++        pppoe_frame(s, ETH_DISC, 0xa7, s->session, NULL, 0);
++        pppoe_reset(s);
++        break;
++    case 9: /* LCP Echo-Request: replace peer magic with our magic. */
++        if (protocol == PPP_LCP && lcp_open(s) && len >= 4) {
++            uint8_t echo[PPPOE_MTU];
++
++            memcpy(echo, data, len);
++            memcpy(echo, s->lcp + 10, 4);
++            pppoe_control(s, PPP_LCP, 10, id, echo, len);
++        }
++        break;
++    default:
++        break;
++    }
++}
++
++static void pppoe_discovery(PppoeState *s, uint8_t code, uint16_t session,
++                             const uint8_t *peer, const uint8_t *data,
++                             size_t len)
++{
++    uint8_t tags[1494];
++    size_t off, used = 0;
++    bool service = false;
++
++    if (code == 0xa7) {
++        if (s->session && session == s->session && !memcmp(peer, s->peer, 6)) {
++            pppoe_reset(s);
++        }
++        return;
++    }
++    if ((code != 0x09 && code != 0x19) || session ||
++        (s->session && memcmp(peer, s->peer, 6))) {
++        return;
++    }
++    /* Validate all tags before replying or changing session state. */
++    for (off = 0; off < len;) {
++        uint16_t type, tlen;
++
++        if (len - off < 4) {
++            return;
++        }
++        type = lduw_be_p(data + off);
++        tlen = lduw_be_p(data + off + 2);
++        if (tlen > len - off - 4) {
++            return;
++        }
++        if (type == 0) {
++            break;
++        }
++        if (type == 0x0101) {
++            if (service || (tlen &&
++                (tlen != strlen(s->service_name) ||
++                 memcmp(data + off + 4, s->service_name, tlen)))) {
++                return;
++            }
++            service = true;
++        } else if (type == 0x0103 || type == 0x0110) {
++            if (used + tlen + 4 > sizeof(tags) - 520) {
++                return;
++            }
++            memcpy(tags + used, data + off, tlen + 4);
++            used += tlen + 4;
++        }
++        off += tlen + 4;
++    }
++    if (!service) {
++        return;
++    }
++    stw_be_p(tags + used, 0x0101);
++    stw_be_p(tags + used + 2, strlen(s->service_name));
++    memcpy(tags + used + 4, s->service_name, strlen(s->service_name));
++    used += 4 + strlen(s->service_name);
++    memcpy(s->peer, peer, 6);
++    if (code == 0x09) {
++        stw_be_p(tags + used, 0x0102);
++        stw_be_p(tags + used + 2, strlen(s->ac_name));
++        memcpy(tags + used + 4, s->ac_name, strlen(s->ac_name));
++        used += 4 + strlen(s->ac_name);
++        pppoe_frame(s, ETH_DISC, 0x07, 0, tags, used);
++    } else if (s->session && !lcp_open(s)) {
++        pppoe_frame(s, ETH_DISC, 0x65, s->session, tags, used);
++    } else {
++        pppoe_reset(s);
++        if (++s->serial == 0 || s->serial == 0xffff) {
++            s->serial = 1;
++        }
++        s->session = s->serial;
++        s->lcp_id = ++s->id;
++        s->lcp[0] = 1;
++        s->lcp[1] = 4;
++        stw_be_p(s->lcp + 2, PPPOE_MTU);
++        s->lcp[4] = 3;
++        s->lcp[5] = 4;
++        stw_be_p(s->lcp + 6, PPP_PAP);
++        s->lcp[8] = 5;
++        s->lcp[9] = 6;
++        stl_be_p(s->lcp + 10, g_random_int());
++        pppoe_arm(s);
++        pppoe_frame(s, ETH_DISC, 0x65, s->session, tags, used);
++        pppoe_control(s, PPP_LCP, 1, s->lcp_id, s->lcp, sizeof(s->lcp));
++    }
++}
++
++void pppoe_input(PppoeState *s, const uint8_t *buf, size_t len)
++{
++    static const uint8_t broadcast[6] = { 255, 255, 255, 255, 255, 255 };
++    uint16_t type, session, plen, protocol;
++
++    if (len < 20 || buf[14] != 0x11 || (buf[6] & 1)) {
++        return;
++    }
++    type = lduw_be_p(buf + 12);
++    session = lduw_be_p(buf + 16);
++    plen = lduw_be_p(buf + 18);
++    if (plen > len - 20 || plen > 1494 ||
++        (memcmp(buf, isp_mac, 6) &&
++         !(type == ETH_DISC && buf[15] == 0x09 &&
++           !memcmp(buf, broadcast, 6)))) {
++        return;
++    }
++    if (type == ETH_DISC) {
++        pppoe_discovery(s, buf[15], session, buf + 6, buf + 20, plen);
++        return;
++    }
++    if (type != ETH_SESS || buf[15] || !s->session ||
++        session != s->session || memcmp(buf + 6, s->peer, 6) || plen < 2) {
++        return;
++    }
++    protocol = lduw_be_p(buf + 20);
++    buf += 22;
++    len = plen - 2;
++    if (protocol == PPP_LCP || protocol == PPP_PAP || protocol == PPP_IPCP) {
++        pppoe_cp(s, protocol, buf, len);
++    } else if (protocol == PPP_IP && ip_open(s) && len >= 20 &&
++               (buf[0] >> 4) == 4 && ldl_be_p(buf + 12) == GUEST_IP) {
++        uint8_t frame[PPPOE_MTU + 14];
++
++        memcpy(frame, isp_mac, 6);
++        memcpy(frame + 6, s->peer, 6);
++        stw_be_p(frame + 12, 0x0800);
++        memcpy(frame + 14, buf, len);
++        s->to_slirp(s->opaque, frame, len + 14);
++    } else if (lcp_open(s) && protocol != PPP_IP) {
++        uint8_t reject[PPPOE_MTU - 4];
++        size_t copy = MIN(len, sizeof(reject) - 2);
++
++        stw_be_p(reject, protocol);
++        memcpy(reject + 2, buf, copy);
++        pppoe_control(s, PPP_LCP, 8, ++s->id, reject, copy + 2);
++    }
++}
++
++void pppoe_output(PppoeState *s, const uint8_t *buf, size_t len)
++{
++    if (!ip_open(s) || len < 14) {
++        return;
++    }
++    if (lduw_be_p(buf + 12) == 0x0800 && len >= 34 &&
++        ldl_be_p(buf + 30) == GUEST_IP) {
++        size_t iplen = lduw_be_p(buf + 16);
++
++        if (iplen >= 20 && iplen <= len - 14) {
++            pppoe_ppp(s, PPP_IP, buf + 14, iplen);
++        }
++    } else if (lduw_be_p(buf + 12) == 0x0806 && len >= 42 &&
++               lduw_be_p(buf + 20) == 1 &&
++               ldl_be_p(buf + 38) == GUEST_IP) {
++        /* libslirp callbacks must not reenter slirp_input(). */
++        qemu_bh_schedule(s->arp_bh);
++    }
++}
++
++PppoeState *pppoe_new(const NetdevPppoeOptions *opts, PppoeSend to_guest,
++                      PppoeSend to_slirp, void *opaque, Error **errp)
++{
++    g_autoptr(GKeyFile) file = g_key_file_new();
++    g_autoptr(GError) error = NULL;
++    PppoeState *s = g_new0(PppoeState, 1);
++    const char *keys[] = {
++        "username", "password", "ac-name", "service-name", NULL
++    };
++    const char *values[] = { opts->username, opts->password,
++                            opts->ac_name, opts->service_name };
++    char **targets[] = { &s->username, &s->password,
++                        &s->ac_name, &s->service_name };
++    size_t i;
++
++    s->to_guest = to_guest;
++    s->to_slirp = to_slirp;
++    s->opaque = opaque;
++    s->timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, pppoe_retry, s);
++    s->arp_bh = qemu_bh_new(pppoe_arp, s);
++    pppoe_reset(s);
++    if (opts->config && !g_key_file_load_from_file(file, opts->config,
++                                                 G_KEY_FILE_NONE, &error)) {
++        error_setg(errp, "Cannot load PPPoE config '%s': %s",
++                   opts->config, error->message);
++        goto fail;
++    }
++    if (opts->config && !g_key_file_has_group(file, "pppoe")) {
++        error_setg(errp, "PPPoE config requires a [pppoe] section");
++        goto fail;
++    }
++    if (opts->config) {
++        g_auto(GStrv) file_keys = g_key_file_get_keys(file, "pppoe",
++                                                    NULL, NULL);
++
++        for (i = 0; file_keys && file_keys[i]; i++) {
++            if (!g_strv_contains(keys, file_keys[i])) {
++                error_setg(errp, "Unknown PPPoE config key '%s'", file_keys[i]);
++                goto fail;
++            }
++        }
++    }
++    for (i = 0; i < G_N_ELEMENTS(values); i++) {
++        if (values[i]) {
++            *targets[i] = g_strdup(values[i]);
++        } else if (g_key_file_has_key(file, "pppoe", keys[i], NULL)) {
++            *targets[i] = g_key_file_get_string(file, "pppoe", keys[i], &error);
++            if (error) {
++                error_setg(errp, "Invalid PPPoE config key '%s'", keys[i]);
++                goto fail;
++            }
++        }
++        if (*targets[i] && strlen(*targets[i]) > 255) {
++            error_setg(errp, "PPPoE '%s' must be at most 255 bytes", keys[i]);
++            goto fail;
++        }
++    }
++    if (!!s->username != !!s->password) {
++        error_setg(errp,
++                   "PPPoE username and password must be specified together");
++        goto fail;
++    }
++    if (!s->ac_name) {
++        s->ac_name = g_strdup("QEMU ISP");
++    }
++    if (!s->service_name) {
++        s->service_name = g_strdup("");
++    }
++    return s;
++
++fail:
++    pppoe_free(s);
++    return NULL;
++}
++
++void pppoe_free(PppoeState *s)
++{
++    if (!s) {
++        return;
++    }
++    timer_free(s->timer);
++    qemu_bh_delete(s->arp_bh);
++    g_free(s->username);
++    g_free(s->password);
++    g_free(s->ac_name);
++    g_free(s->service_name);
++    g_free(s);
++}
+diff --git a/net/pppoe.h b/net/pppoe.h
+new file mode 100644
+index 0000000000..37e47dd1dc
+--- /dev/null
++++ b/net/pppoe.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef QEMU_NET_PPPOE_H
++#define QEMU_NET_PPPOE_H
++
++#include "qapi/qapi-types-net.h"
++
++typedef struct PppoeState PppoeState;
++typedef void (*PppoeSend)(void *opaque, const uint8_t *buf, size_t len);
++
++PppoeState *pppoe_new(const NetdevPppoeOptions *opts, PppoeSend to_guest,
++                      PppoeSend to_slirp, void *opaque, Error **errp);
++void pppoe_free(PppoeState *s);
++void pppoe_input(PppoeState *s, const uint8_t *buf, size_t len);
++void pppoe_output(PppoeState *s, const uint8_t *buf, size_t len);
++
++#endif
+diff --git a/net/slirp.c b/net/slirp.c
+index eea12e7981..9ef0c1d43d 100644
+--- a/net/slirp.c
++++ b/net/slirp.c
+@@ -50,6 +50,8 @@
+ #include "migration/register.h"
+ #include "migration/vmstate.h"
+ #include "migration/qemu-file-types.h"
++#include "migration/blocker.h"
++#include "pppoe.h"
+ 
+ static int get_str_sep(char *buf, int buf_size, const char **pp, int sep)
+ {
+@@ -91,6 +93,8 @@ struct GuestFwd {
+ 
+ typedef struct SlirpState {
+     NetClientState nc;
++    PppoeState *pppoe;
++    Error *pppoe_blocker;
+     QTAILQ_ENTRY(SlirpState) entry;
+     Slirp *slirp;
+     Notifier poll_notifier;
+@@ -121,14 +125,36 @@ static ssize_t net_slirp_send_packet(const void *pkt, size_t pkt_len,
+ {
+     SlirpState *s = opaque;
+ 
++    if (s->pppoe) {
++        pppoe_output(s->pppoe, pkt, pkt_len);
++        return pkt_len;
++    }
+     return qemu_send_packet(&s->nc, pkt, pkt_len);
+ }
+ 
++static void net_pppoe_to_guest(void *opaque, const uint8_t *buf, size_t len)
++{
++    SlirpState *s = opaque;
++
++    qemu_send_packet(&s->nc, buf, len);
++}
++
++static void net_pppoe_to_slirp(void *opaque, const uint8_t *buf, size_t len)
++{
++    SlirpState *s = opaque;
++
++    slirp_input(s->slirp, buf, len);
++}
++
+ static ssize_t net_slirp_receive(NetClientState *nc, const uint8_t *buf, size_t size)
+ {
+     SlirpState *s = DO_UPCAST(SlirpState, nc, nc);
+ 
+-    slirp_input(s->slirp, buf, size);
++    if (s->pppoe) {
++        pppoe_input(s->pppoe, buf, size);
++    } else {
++        slirp_input(s->slirp, buf, size);
++    }
+ 
+     return size;
+ }
+@@ -151,10 +177,12 @@ static void net_slirp_cleanup(NetClientState *nc)
+ {
+     SlirpState *s = DO_UPCAST(SlirpState, nc, nc);
+ 
++    migrate_del_blocker(&s->pppoe_blocker);
+     g_slist_free_full(s->fwd, slirp_free_fwd);
+     main_loop_poll_remove_notifier(&s->poll_notifier);
+     unregister_savevm(NULL, "slirp", s->slirp);
+     slirp_cleanup(s->slirp);
++    pppoe_free(s->pppoe);
+     if (s->exit_notifier.notify) {
+         qemu_remove_exit_notifier(&s->exit_notifier);
+     }
+@@ -169,6 +197,13 @@ static NetClientInfo net_slirp_info = {
+     .cleanup = net_slirp_cleanup,
+ };
+ 
++static NetClientInfo net_pppoe_info = {
++    .type = NET_CLIENT_DRIVER_PPPOE,
++    .size = sizeof(SlirpState),
++    .receive = net_slirp_receive,
++    .cleanup = net_slirp_cleanup,
++};
++
+ static void net_slirp_guest_error(const char *msg, void *opaque)
+ {
+     qemu_log_mask(LOG_GUEST_ERROR, "%s", msg);
+@@ -433,6 +468,7 @@ static int net_slirp_init(NetClientState *peer, const char *model,
+                           const char *smb_export, const char *vsmbserver,
+                           const char **dnssearch, const char *vdomainname,
+                           const char *tftp_server_name,
++                          const NetdevPppoeOptions *pppoe_opts,
+                           Error **errp)
+ {
+     /* default settings according to historic slirp */
+@@ -628,7 +664,8 @@ static int net_slirp_init(NetClientState *peer, const char *model,
+         return -1;
+     }
+ 
+-    nc = qemu_new_net_client(&net_slirp_info, peer, model, name);
++    nc = qemu_new_net_client(pppoe_opts ? &net_pppoe_info : &net_slirp_info,
++                             peer, model, name);
+ 
+     qemu_set_info_str(nc, "net=%s,restrict=%s", inet_ntoa(net),
+                       restricted ? "on" : "off");
+@@ -639,6 +676,10 @@ static int net_slirp_init(NetClientState *peer, const char *model,
+          SLIRP_CHECK_VERSION(4, 9, 0) ? 6 :
+          SLIRP_CHECK_VERSION(4, 7, 0) ? 4 : 1;
+     cfg.restricted = restricted;
++    if (pppoe_opts) {
++        cfg.if_mtu = 1492;
++        cfg.if_mru = 1492;
++    }
+     cfg.in_enabled = ipv4;
+     cfg.vnetwork = net;
+     cfg.vnetmask = mask;
+@@ -693,6 +734,19 @@ static int net_slirp_init(NetClientState *peer, const char *model,
+     }
+ #endif
+ 
++    if (pppoe_opts) {
++        s->pppoe = pppoe_new(pppoe_opts, net_pppoe_to_guest,
++                             net_pppoe_to_slirp, s, errp);
++        if (!s->pppoe) {
++            goto error;
++        }
++        error_setg(&s->pppoe_blocker,
++                   "PPPoE session migration is not supported");
++        if (migrate_add_blocker(&s->pppoe_blocker, errp) < 0) {
++            goto error;
++        }
++    }
++
+     s->exit_notifier.notify = slirp_smb_exit;
+     qemu_add_exit_notifier(&s->exit_notifier);
+     return 0;
+@@ -1290,19 +1344,17 @@ static const char **slirp_dnssearch(const NetdevUserDomainSuffixList *dnsname)
+     return ret;
+ }
+ 
+-int net_init_slirp(const Netdev *netdev, const char *name,
+-                   NetClientState *peer, Error **errp)
++static int net_init_slirp_common(const NetdevUserOptions *user,
++                                  const NetdevPppoeOptions *pppoe_opts,
++                                  const char *name, NetClientState *peer,
++                                  Error **errp)
+ {
+     struct slirp_config_str *config;
+     char *vnet;
+     int ret;
+-    const NetdevUserOptions *user;
+     const char **dnssearch;
+     bool ipv4 = true, ipv6 = true;
+ 
+-    assert(netdev->type == NET_CLIENT_DRIVER_USER);
+-    user = &netdev->u.user;
+-
+     if ((user->has_ipv6 && user->ipv6 && !user->has_ipv4) ||
+         (user->has_ipv4 && !user->ipv4)) {
+         ipv4 = 0;
+@@ -1323,14 +1375,15 @@ int net_init_slirp(const Netdev *netdev, const char *name,
+     net_init_slirp_configs_host(user->hostfwd);
+     net_init_slirp_configs_guest(user->guestfwd);
+ 
+-    ret = net_slirp_init(peer, "user", name, user->q_restrict,
++    ret = net_slirp_init(peer, pppoe_opts ? "pppoe" : "user", name,
++                         user->q_restrict,
+                          ipv4, vnet, user->host,
+                          ipv6, user->ipv6_prefix, user->ipv6_prefixlen,
+                          user->ipv6_host, user->hostname, user->tftp,
+                          user->bootfile, user->dhcpstart,
+                          user->dns, user->ipv6_dns, user->smb,
+                          user->smbserver, dnssearch, user->domainname,
+-                         user->tftp_server_name, errp);
++                         user->tftp_server_name, pppoe_opts, errp);
+ 
+     while (slirp_configs) {
+         config = slirp_configs;
+@@ -1343,3 +1396,19 @@ int net_init_slirp(const Netdev *netdev, const char *name,
+ 
+     return ret;
+ }
++
++int net_init_slirp(const Netdev *netdev, const char *name,
++                   NetClientState *peer, Error **errp)
++{
++    assert(netdev->type == NET_CLIENT_DRIVER_USER);
++    return net_init_slirp_common(&netdev->u.user, NULL, name, peer, errp);
++}
++
++int net_init_pppoe(const Netdev *netdev, const char *name,
++                   NetClientState *peer, Error **errp)
++{
++    const NetdevUserOptions user = { .has_ipv6 = true, .ipv6 = false };
++
++    assert(netdev->type == NET_CLIENT_DRIVER_PPPOE);
++    return net_init_slirp_common(&user, &netdev->u.pppoe, name, peer, errp);
++}
+diff --git a/qapi/net.json b/qapi/net.json
+index f0312dfb71..7db9a59821 100644
+--- a/qapi/net.json
++++ b/qapi/net.json
+@@ -381,6 +381,27 @@
+     '*guestfwd':  ['NetdevUserGuestForward'],
+     '*tftp-server-name': 'str' } }
+ 
++##
++# @NetdevPppoeOptions:
++#
++# @username: required PAP user name; omit both credentials to accept
++#     any user name and password
++#
++# @password: required PAP password
++#
++# @config: INI file containing a [pppoe] section; command-line values
++#     override it
++#
++# @ac-name: access concentrator name (default: QEMU ISP)
++#
++# @service-name: advertised service name (default: empty)
++#
++# Since: 11.2
++##
++{ 'struct': 'NetdevPppoeOptions',
++  'data': { '*username': 'str', '*password': 'str', '*config': 'str',
++            '*ac-name': 'str', '*service-name': 'str' } }
++
+ ##
+ # @NetdevTapOptions:
+ #     Used to configure a host TAP network interface backend.
+@@ -936,11 +957,14 @@
+ #
+ # @passt: since 10.1
+ #
++# @pppoe: simulated IPv4 ISP with PAP authentication (since 11.2)
++#
+ # Since: 2.7
+ ##
+ { 'enum': 'NetClientDriver',
+   'data': [ 'none', 'nic',
+             { 'name': 'user', 'if': 'CONFIG_SLIRP' },
++            { 'name': 'pppoe', 'if': 'CONFIG_SLIRP' },
+             'tap', 'l2tpv3', 'socket', 'stream', 'dgram',
+             { 'name': 'vde', 'if': 'CONFIG_VDE' },
+             'bridge', 'hubport',
+@@ -971,6 +995,8 @@
+                   'if': 'CONFIG_PASST' },
+     'user':     { 'type': 'NetdevUserOptions',
+                   'if': 'CONFIG_SLIRP' },
++    'pppoe':    { 'type': 'NetdevPppoeOptions',
++                  'if': 'CONFIG_SLIRP' },
+     'tap':      'NetdevTapOptions',
+     'l2tpv3':   'NetdevL2TPv3Options',
+     'socket':   'NetdevSocketOptions',
+diff --git a/qemu-options.hx b/qemu-options.hx
+index 5fe9d73eaa..1be0b84fbf 100644
+--- a/qemu-options.hx
++++ b/qemu-options.hx
+@@ -2998,6 +2998,10 @@ DEF("netdev", HAS_ARG, QEMU_OPTION_netdev,
+     "                'param' allows to pass any option defined by passt(1)\n"
+ #endif
+ #ifdef CONFIG_SLIRP
++    "-netdev pppoe,id=str[,username=user,password=pass][,config=file]\n"
++    "         [,ac-name=name][,service-name=name]\n"
++    "                simulate an IPv4 PPPoE ISP using user mode networking;\n"
++    "                accept any PAP credentials unless a pair is configured\n"
+     "-netdev user,id=str[,ipv4=on|off][,net=addr[/mask]][,host=addr]\n"
+     "         [,ipv6=on|off][,ipv6-net=addr[/int]][,ipv6-host=addr]\n"
+     "         [,restrict=on|off][,hostname=host][,dhcpstart=addr]\n"
+@@ -3161,7 +3165,7 @@ DEF("nic", HAS_ARG, QEMU_OPTION_nic,
+     "passt|"
+ #endif
+ #ifdef CONFIG_SLIRP
+-    "user|"
++    "user|pppoe|"
+ #endif
+ #ifdef __linux__
+     "l2tpv3|"
+@@ -3196,7 +3200,7 @@ DEF("net", HAS_ARG, QEMU_OPTION_net,
+     "passt|"
+ #endif
+ #ifdef CONFIG_SLIRP
+-    "user|"
++    "user|pppoe|"
+ #endif
+     "tap|"
+     "bridge|"
+@@ -3216,7 +3220,7 @@ DEF("net", HAS_ARG, QEMU_OPTION_net,
+     "                old way to initialize a host network interface\n"
+     "                (use the -netdev option if possible instead)\n", QEMU_ARCH_ALL)
+ SRST
+-``-nic [tap|passt|bridge|user|l2tpv3|vde|netmap|af-xdp|vhost-user|socket][,...][,mac=macaddr][,model=mn]``
++``-nic [tap|passt|bridge|user|pppoe|l2tpv3|vde|netmap|af-xdp|vhost-user|socket][,...][,mac=macaddr][,model=mn]``
+     This option is a shortcut for configuring both the on-board
+     (default) guest NIC hardware and the host network backend in one go.
+     The host backend options are the same as with the corresponding
+@@ -3361,6 +3365,19 @@ SRST
+ 
+         |qemu_system| -nic passt,param=--trace,param=--log=trace.log
+ 
++``-netdev pppoe,id=id[,username=user,password=pass][,config=file][,ac-name=name][,service-name=name]``
++    Simulate a single-session IPv4 PPPoE ISP using libslirp for host
++    networking. Guests dial a PPPoE connection with PAP authentication.
++    With no credentials configured, any user name and password are
++    accepted. Otherwise both must match the configured pair.
++
++    ``config=file`` reads these options from a UTF-8 INI file with a
++    ``[pppoe]`` section. Command-line options override the file.
++    The default access concentrator name is ``QEMU ISP`` and the default
++    service name is empty. The guest receives address ``10.0.2.15``,
++    peer address ``10.0.2.2`` and DNS server ``10.0.2.3``. MTU is 1492.
++    IPv6, CHAP, PPP compression, migration and snapshots are not supported.
++
+ ``-netdev user,id=id[,option][,option][,...]``
+     Configure user mode host network backend which requires no
+     administrator privilege to run. Valid options are:
+@@ -4081,7 +4098,7 @@ SRST
+     Use ``-net nic,model=help`` for a list of available devices for your
+     target.
+ 
+-``-net user|passt|tap|bridge|socket|l2tpv3|vde[,...][,name=name]``
++``-net user|pppoe|passt|tap|bridge|socket|l2tpv3|vde[,...][,name=name]``
+     Configure a host network backend (with the options corresponding to
+     the same ``-netdev`` option) and connect it to the emulated hub 0
+     (the default hub). Use name to specify the name of the hub port.
+diff --git a/tests/functional/pppoe-isp.py b/tests/functional/pppoe-isp.py
+new file mode 100644
+index 0000000000..bd2490c230
+--- /dev/null
++++ b/tests/functional/pppoe-isp.py
+@@ -0,0 +1,332 @@
++#!/usr/bin/env python3
++# SPDX-License-Identifier: GPL-2.0-or-later
++"""Wire-level PPPoE ISP checks; run with a libslirp-enabled QEMU executable.
++
++    python tests/functional/pppoe-isp.py build/qemu-system-x86_64.exe
++
++Uses a socket network peer and a local UDP echo server; no guest image or
++Internet access is required.
++"""
++
++import json
++import os
++from pathlib import Path
++import socket
++import struct
++import subprocess
++import sys
++import tempfile
++import unittest
++
++
++QEMU = os.path.abspath(sys.argv.pop(1))
++PEER = bytes.fromhex("525400123456")
++ISP = bytes.fromhex("52550a000202")
++
++
++def checksum(data):
++    data += b"\0" * (len(data) % 2)
++    total = sum(struct.unpack(f"!{len(data) // 2}H", data))
++    while total >> 16:
++        total = (total & 0xffff) + (total >> 16)
++    return (~total) & 0xffff
++
++
++def tcp_packet(srcport, dstport, seq, ack, flags, data=b""):
++    packet = struct.pack("!HHIIBBHHH", srcport, dstport, seq, ack,
++                         0x50, flags, 65535, 0, 0) + data
++    pseudo = socket.inet_aton("10.0.2.15") + socket.inet_aton("10.0.2.2")
++    pseudo += struct.pack("!BBH", 0, 6, len(packet))
++    return (packet[:16] + struct.pack("!H", checksum(pseudo + packet))
++            + packet[18:])
++
++
++class Wire:
++    def __init__(self, options="", modern=False):
++        listener = socket.socket()
++        listener.bind(("127.0.0.1", 0))
++        listener.listen(1)
++        listener.settimeout(15)
++        port = listener.getsockname()[1]
++        if modern:
++            network = ["-netdev", "pppoe,id=isp" + options,
++                       "-netdev", f"socket,id=wire,connect=127.0.0.1:{port}",
++                       "-netdev", "hubport,id=isp-port,hubid=0,netdev=isp",
++                       "-netdev", "hubport,id=wire-port,hubid=0,netdev=wire"]
++        else:
++            network = ["-net", "pppoe" + options,
++                       "-net", f"socket,connect=127.0.0.1:{port}"]
++        self.process = subprocess.Popen(
++            [QEMU, "-machine", "none", "-nodefaults", "-display", "none",
++             "-S", "-monitor", "none", "-serial", "none", "-qmp", "stdio"]
++            + network,
++            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
++            stderr=subprocess.PIPE)
++        try:
++            self.sock, _ = listener.accept()
++            self.sock.settimeout(5)
++            self.qmp_greeting = json.loads(self.process.stdout.readline())
++            self.qmp("qmp_capabilities")
++            response = self.qmp("cont")
++            if "error" in response:
++                raise RuntimeError(response)
++        except BaseException as exc:
++            if self.process.poll() is None:
++                self.process.kill()
++            _, stderr = self.process.communicate()
++            raise RuntimeError(stderr.decode(errors="replace")) from exc
++        finally:
++            listener.close()
++        self.session = 0
++
++    def qmp(self, command, arguments=None):
++        request = {"execute": command}
++        if arguments is not None:
++            request["arguments"] = arguments
++        self.process.stdin.write(json.dumps(request).encode() + b"\n")
++        self.process.stdin.flush()
++        while True:
++            line = self.process.stdout.readline()
++            if not line:
++                raise RuntimeError("QEMU exited while waiting for QMP")
++            response = json.loads(line)
++            if "event" not in response:
++                return response
++
++    def close(self):
++        try:
++            self.qmp("quit")
++            self.process.wait(timeout=5)
++        finally:
++            if self.process.poll() is None:
++                self.process.kill()
++            self.sock.close()
++            self.process.communicate()
++
++    def send(self, ethertype, code, data, session=None):
++        if session is None:
++            session = self.session
++        dest = b"\xff" * 6 if code == 9 else ISP
++        packet = dest + PEER + struct.pack("!HBBHH", ethertype, 0x11,
++                                          code, session, len(data)) + data
++        self.sock.sendall(struct.pack("!I", len(packet)) + packet)
++
++    def read_exact(self, count):
++        result = b""
++        while len(result) < count:
++            part = self.sock.recv(count - len(result))
++            if not part:
++                raise RuntimeError("network socket closed")
++            result += part
++        return result
++
++    def receive(self):
++        size, = struct.unpack("!I", self.read_exact(4))
++        packet = self.read_exact(size)
++        assert packet[:6] == PEER
++        assert packet[6:12] == ISP
++        length, = struct.unpack("!H", packet[18:20])
++        assert len(packet) >= length + 20
++        return packet[:length + 20]
++
++    def cp(self, protocol, code, ident, data=b""):
++        self.send(0x8864, 0, struct.pack("!HBBH", protocol, code, ident,
++                                       len(data) + 4) + data)
++
++    def send_ipv4(self, protocol, payload):
++        ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(payload),
++                         1, 0, 64, protocol, 0,
++                         socket.inet_aton("10.0.2.15"),
++                         socket.inet_aton("10.0.2.2"))
++        ip = ip[:10] + struct.pack("!H", checksum(ip)) + ip[12:]
++        self.send(0x8864, 0, b"\x00\x21" + ip + payload)
++
++    def receive_ipv4(self, protocol):
++        reply = self.receive()
++        assert reply[20:22] == b"\x00\x21"
++        ip = reply[22:]
++        assert ip[9] == protocol
++        assert checksum(ip[:(ip[0] & 15) * 4]) == 0
++        return ip[(ip[0] & 15) * 4:]
++
++    def discovery(self, service=b""):
++        tags = struct.pack("!HH", 0x101, len(service)) + service
++        tags += b"\x01\x03\x00\x04test"
++        self.send(0x8863, 9, tags, 0)
++        offer = self.receive()
++        assert offer[15] == 7
++        assert b"\x01\x03\x00\x04test" in offer[20:]
++        self.send(0x8863, 0x19, tags, 0)
++        pads = self.receive()
++        assert pads[15] == 0x65
++        self.session, = struct.unpack("!H", pads[16:18])
++        assert self.session
++        request = self.receive()
++        assert request[20:23] == b"\xc0\x21\x01"
++        # A retransmitted PADR must retain the same session.
++        self.send(0x8863, 0x19, tags, 0)
++        assert self.receive() == pads
++        return request
++
++    def lcp(self, service=b""):
++        request = self.discovery(service)
++        self.cp(0xc021, 2, request[23], request[26:])
++        options = bytes.fromhex("010405d4050612345678")
++        self.cp(0xc021, 1, 31, options)
++        ack = self.receive()
++        assert ack[20:] == struct.pack("!HBBH", 0xc021, 2, 31,
++                                       len(options) + 4) + options
++
++    def pap(self, user=b"anything", password=b"anything"):
++        data = bytes([len(user)]) + user + bytes([len(password)]) + password
++        self.cp(0xc023, 1, 32, data)
++        return self.receive()
++
++    def connect(self, user=b"anything", password=b"anything", service=b""):
++        self.lcp(service)
++        ack = self.pap(user, password)
++        assert ack[20:23] == b"\xc0\x23\x02"
++        request = self.receive()
++        assert request[20:23] == b"\x80\x21\x01"
++        self.cp(0x8021, 2, request[23], request[26:])
++        options = bytes.fromhex("030600000000810600000000830600000000")
++        self.cp(0x8021, 1, 33, options)
++        nak = self.receive()
++        assert nak[20:23] == b"\x80\x21\x03"
++        assert nak[26:] == bytes.fromhex(
++            "03060a00020f81060a00020383060a000203")
++        self.cp(0x8021, 1, 34, nak[26:])
++        ack = self.receive()
++        assert ack[20:23] == b"\x80\x21\x02"
++
++
++class PppoeTests(unittest.TestCase):
++    def wire(self, options="", modern=False):
++        wire = Wire(options, modern)
++        self.addCleanup(wire.close)
++        return wire
++
++    def test_any_credentials_and_redial(self):
++        wire = self.wire()
++        wire.connect()
++        old = wire.session
++        wire.send(0x8863, 0xa7, b"")
++        wire.connect(b"different", b"password")
++        self.assertNotEqual(wire.session, old)
++        wire.cp(0xc021, 9, 35, b"\x12\x34\x56\x78ping")
++        echo = wire.receive()
++        self.assertEqual(echo[20:23], b"\xc0\x21\x0a")
++        self.assertEqual(echo[30:], b"ping")
++
++    def test_config_file_and_override(self):
++        with tempfile.TemporaryDirectory(prefix="qemu-pppoe-") as directory:
++            config = Path(directory) / "isp.ini"
++            config.write_text("[pppoe]\nusername=test\npassword=file-secret\n"
++                              "ac-name=Test ISP\n", encoding="utf-8")
++            wire = self.wire(f",config={config},password=override")
++            wire.connect(b"test", b"override")
++
++    def test_netdev_and_service_name(self):
++        wire = self.wire(",service-name=lab,ac-name=Test ISP", modern=True)
++        wire.connect(service=b"lab")
++
++    def test_redial_without_padt(self):
++        wire = self.wire()
++        wire.connect()
++        old = wire.session
++        wire.connect()
++        self.assertNotEqual(wire.session, old)
++
++    def test_wrong_password_and_retry(self):
++        wire = self.wire(",username=test,password=secret")
++        wire.lcp()
++        nak = wire.pap(b"test", b"wrong")
++        self.assertEqual(nak[20:23], b"\xc0\x23\x03")
++        self.assertEqual(wire.receive()[15], 0xa7)
++        wire.connect(b"test", b"secret")
++
++    def test_ipv4_udp_via_slirp(self):
++        wire = self.wire()
++        wire.connect()
++        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as server:
++            server.bind(("127.0.0.1", 0))
++            server.settimeout(5)
++            for payload in (b"QEMU PPPoE ISP integration test", b"x" * 1464):
++                with self.subTest(length=len(payload)):
++                    udp = struct.pack("!HHHH", 23456, server.getsockname()[1],
++                                      len(payload) + 8, 0) + payload
++                    wire.send_ipv4(17, udp)
++                    data, addr = server.recvfrom(2048)
++                    self.assertEqual(data, payload)
++                    server.sendto(data, addr)
++                    self.assertEqual(wire.receive_ipv4(17)[8:], payload)
++
++    def test_ipv4_tcp_via_slirp(self):
++        wire = self.wire()
++        wire.connect()
++        with socket.socket() as server:
++            server.bind(("127.0.0.1", 0))
++            server.listen(1)
++            server.settimeout(5)
++            port = server.getsockname()[1]
++            wire.send_ipv4(6, tcp_packet(23456, port, 1000, 0, 2))
++            synack = wire.receive_ipv4(6)
++            self.assertEqual(synack[13] & 0x12, 0x12)
++            seq, ack = struct.unpack("!II", synack[4:12])
++            self.assertEqual(ack, 1001)
++            remote_seq = (seq + 1) & 0xffffffff
++            wire.send_ipv4(6, tcp_packet(23456, port, 1001, remote_seq, 0x10))
++            conn, _ = server.accept()
++            with conn:
++                conn.settimeout(5)
++                payload = b"PPPoE TCP forwarding"
++                wire.send_ipv4(6, tcp_packet(23456, port, 1001, remote_seq,
++                                            0x18, payload))
++                received = b""
++                while len(received) < len(payload):
++                    chunk = conn.recv(1024)
++                    self.assertTrue(chunk)
++                    received += chunk
++                self.assertEqual(received, payload)
++                conn.sendall(received)
++                echoed = b""
++                for _ in range(10):
++                    tcp = wire.receive_ipv4(6)
++                    echoed += tcp[(tcp[12] >> 4) * 4:]
++                    if len(echoed) >= len(payload):
++                        break
++                self.assertEqual(echoed, payload)
++                wire.send_ipv4(6, tcp_packet(23456, port, 1001 + len(payload),
++                                            (remote_seq + len(payload))
++                                            & 0xffffffff, 0x10))
++
++    def test_migration_blocked(self):
++        wire = self.wire()
++        response = wire.qmp("migrate", {"uri": "tcp:127.0.0.1:1"})
++        self.assertIn("error", response)
++        self.assertIn("PPPoE", response["error"]["desc"])
++
++    def test_lcp_retransmission(self):
++        wire = self.wire()
++        request = wire.discovery()
++        self.assertEqual(wire.receive(), request)
++
++    def test_invalid_config(self):
++        with tempfile.TemporaryDirectory(prefix="qemu-pppoe-") as directory:
++            config = Path(directory) / "isp.ini"
++            cases = [("[pppoe]\nusername=test\n", "specified together"),
++                     ("[pppoe]\nusernme=test\n", "Unknown PPPoE config key"),
++                     ("[other]\n", "requires a [pppoe] section")]
++            for contents, expected in cases:
++                with self.subTest(contents=contents):
++                    config.write_text(contents, encoding="utf-8")
++                    result = subprocess.run(
++                        [QEMU, "-machine", "none", "-nodefaults", "-display",
++                         "none", "-net", f"pppoe,config={config}"],
++                        capture_output=True, timeout=10)
++                    self.assertNotEqual(result.returncode, 0)
++                    self.assertIn(expected, result.stderr.decode())
++
++
++if __name__ == "__main__":
++    unittest.main()
