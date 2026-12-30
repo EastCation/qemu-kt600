@@ -14,9 +14,10 @@
 
 ### 实验性移植 FX5600（NV31）
 
-新增 [FX5600 实验预发布](https://github.com/EastCation/qemu-kt600/releases/tag/v0.4.11-fx5600-experimental)：
-Windows x64 ZIP Pack、CPU / 宿主 Vulkan 渲染、对应源码快照与组合补丁。
-实际 Longhorn 4074 Aero 已由用户确认鼠标正常、任务栏及侧边栏闪烁消失。
+新增 [FX5600 Aero / Longhorn 3706 实验预发布](https://github.com/EastCation/qemu-kt600/releases/tag/v0.4.12-fx5600-aero)：
+Windows x64 独立 runtime、3706 安装与运行脚本、对应源码快照与组合补丁。
+用户已在实际 Longhorn 4074 / Vista 环境确认 FX5600 Aero 完全可用。
+3706 默认历史 RTC 日期并关闭网络，完整安装仍待验收；见 [3706 运行说明](packaging/longhorn3706/README-Longhorn3706.zh-CN.md)。
 移植尚不完整；详见 [说明与运行方法](docs/fx5600-experimental-release.md)。
 
 ![实验性 FX5600 在 Longhorn 4074 中运行 Aero](docs/images/longhorn4074-fx5600.png)

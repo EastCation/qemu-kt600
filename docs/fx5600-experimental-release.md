@@ -1,7 +1,9 @@
 # 实验性移植 FX5600（NV31）
 
 本次个人实验预发布提供 Windows x64 ZIP Pack、对应 QEMU 主源码快照和组合补丁。
-用户已在实际 Longhorn 4074 Aero 中确认鼠标正常、任务栏/侧边栏/窗口闪烁消失。
+用户已在实际 Longhorn 4074 和 Vista 环境确认 FX5600 Aero 完全可用。
+v0.4.12 新增 [Longhorn 3706 独立运行包](../packaging/longhorn3706/README-Longhorn3706.zh-CN.md)，
+其完整安装尚待验收，不能由其他系统的 Aero 验收替代。
 
 ![Longhorn 4074 Aero 实际运行截图](images/longhorn4074-fx5600.png)
 

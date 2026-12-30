@@ -1,3 +1,16 @@
+MoeRain C-KT600L × QEMU `kt600` v0.4.12-fx5600-aero
+=================================================
+
+- 用户确认 FX5600 Aero 已完全可用；已在既有 Longhorn 4074 / Vista 环境实际验收。
+- 新增独立 Longhorn 3706 runtime、安装入口和运行入口，默认 WHPX / Vulkan / SDL / stdio monitor。
+- 默认历史 RTC 日期 `2002-11-01T12:00:00`，使用客户机时钟并关闭网络，避免自动校时触发到期检查。
+- 包含 NV31 第三 DDC 总线、PMPEG 方法陷阱、VT8237 CF9 reset 和 AC'97 DXS0 本地调试修补。
+- 3706 完整安装与真实声音尚待验收；本机提供的 3706 ISO 有尾部截断，详见运行说明。
+- 提供对应源码快照、组合补丁和校验值；不分发系统 ISO、客户机磁盘、专有显卡 ROM 或密钥。
+
+运行说明见 [Longhorn 3706 实验包](packaging/longhorn3706/README-Longhorn3706.zh-CN.md)。
+这是个人实验版本，不是完整 FX5600 兼容性承诺，不用于 QEMU 上游贡献。
+
 MoeRain C-KT600L × QEMU `kt600` v0.4.11-fx5600-experimental
 =======================================================
 
