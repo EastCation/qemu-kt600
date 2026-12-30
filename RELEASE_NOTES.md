@@ -1,3 +1,18 @@
+MoeRain C-KT600L × QEMU `kt600` v0.4.13-cdda-audio
+================================================
+
+- 完善 Windows 7 数字 CD 音频读取：`READ CD 0xf0`、`READ CD MSF`、跨轨读取、能力声明与介质事件。
+- 修正 VIA AC97 旧式 SGD / DXS 格式、DMA 表交接、缓冲、DAC 时钟及延迟 ISR 续交。
+- Intel HDA 满缓冲时保留样本，限制延迟后的 DMA 追赶；提供禁用 AC97 的 HDA 启动入口。
+- 包含 NV31 可选 Vulkan 绘制线程、索引合批及 SDL 欠载跟踪；绘制线程和 Windows 高精度等待默认关闭。
+- 75 项回归通过：IDE/CDDA 21、AC97 5、HDA 4、NV31 软件 22、NV31 Vulkan 线程 22、AHCI 换盘 1。
+- 独立 Windows x64 runtime、启动脚本、对应完整源码、基于 `f210851c08` 的组合补丁及 SHA256 校验值。
+- 完整快照保留现有 RV350、共享 Vulkan 和打印机实验修改，本次未重新完整验收这些设备。PPPoE 仍为独立可选补丁，未编入本包。
+- 拖动客户机窗口的卡顿、WMP 短暂静音及客户机时钟漂移仍未解决；TCG 下的完整客户机播放对照尚未完成。
+
+运行说明见 [CDDA 实验包](packaging/cdda/README-CDDA.zh-CN.md)。
+个人 AI 辅助实验 Fork，不用于 QEMU 上游贡献；不附带客户机磁盘、音乐或系统镜像、驱动和专有显卡 ROM。
+
 未发布：PPPoE 模拟 ISP 可选补丁
 ================================
 

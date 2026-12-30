@@ -12,6 +12,14 @@
 
 ## 状态
 
+### 音乐 CD 数字播放与声卡修正
+
+[v0.4.13-cdda-audio 实验预发布](https://github.com/EastCation/qemu-kt600/releases/tag/v0.4.13-cdda-audio)
+提供更新后的 `runtime/qemu-system-x86_64.exe`、VIA AC97 / Intel HDA 两个启动入口、完整对应源码及组合补丁。
+Windows 7 Lite 中 8 条音轨已校验，数字播放、暂停、恢复和切换曲目已实测。
+拖动窗口卡顿、WMP 短暂静音和客户机时钟漂移仍待后续处理。
+用法、验证范围和实验开关见 [CDDA 运行说明](packaging/cdda/README-CDDA.zh-CN.md)。
+
 ### PPPoE 模拟 ISP（可选补丁）
 
 新增 [`patches/qemu-pppoe-isp.patch`](patches/qemu-pppoe-isp.patch)：
@@ -381,8 +389,8 @@ qemu-system-x86_64 -M kt600 -bios bios.bin -m 512 -audio sdl \
   `READ DISC INFORMATION`、`READ SUBCHANNEL`（格式 0/1/2）、
   `READ CD`、`SEEK` 等命令；TOC 时间、轨道控制位（数据/音频）、
   暂停与播放状态均按 MMC 规范返回。
-- 整张光盘仍以 2048 字节逻辑扇区呈现：数据轨道可以正常读文件和
-  启动；音频轨道与预间隙（pregap）在 2048 字节视图里读出为 0。
+- 块层保留 2048 字节逻辑视图供数据轨读取和启动；ATAPI `READ(10/12)`
+  遇到音频轨或跨入音频轨时返回轨道模式错误。音频内容应通过 `READ CD` 读取。
 - 预间隙：CUE 中 `INDEX 00` 的数据在 BIN 内时可直接读出；MDS 的
   pregap 不在 MDF 内，按规范以静音扇区补齐。
 - 可用 `qemu-img info -f cdda disc.cue` 检查解析出的总扇区数：
