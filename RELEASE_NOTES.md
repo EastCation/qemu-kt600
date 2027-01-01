@@ -1,3 +1,13 @@
+MoeRain C-KT600L — RV350-Release
+===============================
+
+- WHPX + AGP RV350 + Vulkan；Vista 与 Win7 Aero 已分别由用户验收。
+- 修复宏平铺地址、PVS 并行标量与 SDL 光标定位；加入 DXT/Cube/mip/各向异性及 16 位目标支持。
+- 补齐 WHPX MMIO PUSH，修复 Win7 `0xFC`；Win7 入口配套关闭 VMware 端口和频率接口声明，排除已复现的 `0x8E` 路径。
+- Windows x64 运行包、完整对应源码、基线组合补丁、验证记录、许可证及 SHA256。
+- 两套入口使用持久差分盘，保留原 VHD；保留 PS/2、增加 USB 相对鼠标与交互 Monitor。
+- 部分图形路径仍由 CPU 执行，未宣称全 Vulkan 或全部游戏兼容。详见 [发行说明](docs/rv350-release.zh-CN.md)。
+
 MoeRain C-KT600L × QEMU `kt600` v0.4.13-cdda-audio
 ================================================
 

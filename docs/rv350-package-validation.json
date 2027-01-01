@@ -1,0 +1,111 @@
+{
+  "qemu": "QEMU emulator version 11.1.93 (v11.2.0-rc3-1-g9f1af72cfb-dirty)\nCopyright (c) 2003-2026 Fabrice Bellard and the QEMU Project developers\n",
+  "qemu-img": "qemu-img version 11.1.93 (v11.2.0-rc3-1-g9f1af72cfb-dirty)\nCopyright (c) 2003-2026 Fabrice Bellard and the QEMU Project developers\n",
+  "Run-Vista.cmd": "vista / WHPX / RV350 AGP / Vulkan: on\nPersistent differential disk: F:\\Temp\\opencode\\rv350-final\\extracted\\KT600-RV350-win64\\data\\vista.qcow2\nPS/2 retained; relative USB mouse enabled. Monitor: Ctrl+Alt+2.\n",
+  "Run-Win7.cmd": "win7 / WHPX / RV350 AGP / Vulkan: on\nPersistent differential disk: F:\\Temp\\opencode\\rv350-final\\extracted\\KT600-RV350-win64\\data\\win7.qcow2\nPS/2 retained; relative USB mouse enabled. Monitor: Ctrl+Alt+2.\n",
+  "whpx-vulkan-0": {
+    "renderer": "Vulkan: NVIDIA GeForce RTX 4060 Laptop GPU",
+    "pci": [
+      [
+        4358,
+        12681
+      ],
+      [
+        4358,
+        45464
+      ],
+      [
+        4358,
+        12617
+      ],
+      [
+        4358,
+        12344
+      ],
+      [
+        4358,
+        12344
+      ],
+      [
+        4358,
+        12344
+      ],
+      [
+        4358,
+        12548
+      ],
+      [
+        4358,
+        12839
+      ],
+      [
+        4358,
+        1393
+      ],
+      [
+        4358,
+        12375
+      ],
+      [
+        4358,
+        12377
+      ]
+    ],
+    "agp_gpu_realized": true,
+    "stderr": "F:\\Temp\\opencode\\rv350-final\\extracted\\KT600-RV350-win64\\runtime\\qemu-system-x86_64.exe: warning: Ignoring request for interrupt vector 0\r\nF:\\Temp\\opencode\\rv350-final\\extracted\\KT600-RV350-win64\\runtime\\qemu-system-x86_64.exe: WHPX: Failed to set register 00002095, hr=c0350005\r\n"
+  },
+  "whpx-vulkan-1": {
+    "renderer": "Vulkan: AMD Radeon 780M Graphics",
+    "pci": [
+      [
+        4358,
+        12681
+      ],
+      [
+        4358,
+        45464
+      ],
+      [
+        4358,
+        12617
+      ],
+      [
+        4358,
+        12344
+      ],
+      [
+        4358,
+        12344
+      ],
+      [
+        4358,
+        12344
+      ],
+      [
+        4358,
+        12548
+      ],
+      [
+        4358,
+        12839
+      ],
+      [
+        4358,
+        1393
+      ],
+      [
+        4358,
+        12375
+      ],
+      [
+        4358,
+        12377
+      ]
+    ],
+    "agp_gpu_realized": true,
+    "stderr": "F:\\Temp\\opencode\\rv350-final\\extracted\\KT600-RV350-win64\\runtime\\qemu-system-x86_64.exe: warning: Ignoring request for interrupt vector 0\r\nF:\\Temp\\opencode\\rv350-final\\extracted\\KT600-RV350-win64\\runtime\\qemu-system-x86_64.exe: WHPX: Failed to set register 00002095, hr=c0350005\r\n"
+  },
+  "manifest": "Every packaged SHA256 matched",
+  "archives": "ZIP CRCs passed; no OS disk or proprietary ROM",
+  "source_tree": "88c5839ee7677670b708c7bfbdf44a9e94dc9408"
+}

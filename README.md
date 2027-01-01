@@ -12,6 +12,14 @@
 
 ## 状态
 
+### RV350 / Vista 与 Windows 7 Aero
+
+[RV350-Release](https://github.com/EastCation/qemu-kt600/releases/tag/RV350-Release)
+提供 WHPX + AGP RV350 + Vulkan 的 Windows x64 运行包、完整对应源码及组合补丁。
+Vista 与 Win7 的 Aero 均已由用户确认正常。Win7 入口包含配套 VMware 接口
+兼容设置；两个入口使用持久差分盘，保留原始 VHD。
+用法、验证范围与限制见 [RV350 发行说明](docs/rv350-release.zh-CN.md)。
+
 ### 音乐 CD 数字播放与声卡修正
 
 [v0.4.13-cdda-audio 实验预发布](https://github.com/EastCation/qemu-kt600/releases/tag/v0.4.13-cdda-audio)

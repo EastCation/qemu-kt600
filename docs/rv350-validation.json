@@ -1,0 +1,57 @@
+{
+  "CPU": {
+    "total": 160,
+    "passed": 159,
+    "skipped": 1,
+    "skipped_cases": [
+      "ok 6 /x86_64.exe/rv350/access/logging # SKIP POSIX qemu log path test"
+    ],
+    "log": "qtest-off-1798783457146006500.log"
+  },
+  "Vulkan-device-0": {
+    "total": 160,
+    "passed": 159,
+    "skipped": 1,
+    "skipped_cases": [
+      "ok 6 /x86_64.exe/rv350/access/logging # SKIP POSIX qemu log path test"
+    ],
+    "log": "qtest-0-1798783457170340300.log"
+  },
+  "Vulkan-device-1": {
+    "total": 160,
+    "passed": 159,
+    "skipped": 1,
+    "skipped_cases": [
+      "ok 6 /x86_64.exe/rv350/access/logging # SKIP POSIX qemu log path test"
+    ],
+    "log": "qtest-1-1798783457170340300.log"
+  },
+  "KT600": {
+    "total": 8,
+    "passed": 8,
+    "skipped": 0,
+    "skipped_cases": [],
+    "log": "qtest-kt600-1798783511100511400.log"
+  },
+  "accepted-executable-sha256": "f48d50c228c6418e3eb228a9551a69a706d241036f4d7d372bfdf88d0ea37b08",
+  "guest-acceptance": {
+    "vista": "Aero and cursor accepted by user",
+    "win7": "User confirmed Aero normal and authorized final release",
+    "bus": "AGP",
+    "accelerator": "WHPX",
+    "win7_machine_extra": "vmport=off",
+    "win7_cpu": "host,vmware-cpuid-freq=off",
+    "driver_sha256": "f92c75cb3d1a5e4bc36b2a27346ec5754b808950af2bfbbd78ac9e570a30098b",
+    "driver_modified": false,
+    "long_term_stability": "Not claimed"
+  },
+  "win7-renderer-sample": {
+    "x-renderer": "Vulkan: NVIDIA GeForce RTX 4060 Laptop GPU",
+    "x-vulkan-draws": 5876,
+    "x-vulkan-triangles": 26680,
+    "x-software-triangles": 0,
+    "x-vulkan-points": 2269,
+    "x-software-points": 0,
+    "x-vulkan-fallbacks": "primitive=0 samplers=0 texture=0 program=0 raster=0 depth=0 vertices=0 target=0 depth-target=0"
+  }
+}
