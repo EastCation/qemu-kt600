@@ -32,6 +32,16 @@ Chess Titans 的大批次绘制、DXT 块平铺与 ZMASK 深度清除修复。�
 
 ![同一 5219 客体临时切换 CPU 渲染后的 Chess Titans](docs/images/rv350-5219-chess-cpu.png)
 
+### RV350 / Longhorn 4039 开发进展
+
+2027-01-02：补上 PM4 寄存器 DMA 顶点程序上传，修正 X8 字形纹理的
+16×2 微平铺解码。原驱动、TCG/AGP 配置下冷启动，侧边栏和任务栏文字恢复；
+开启 DWM 后窗口标题及文字仍清晰，原全屏粉紫色块未重现。动画停顿尚未解决。
+CPU/Vulkan 完整回归各 163 项通过、2 项环境跳过，KT600 8 项通过。
+此处记录开发版验证，以上通用包的既有二进制尚未包含这两项修复。
+
+![Longhorn 4039 开启 DWM 后的侧边栏、任务栏和窗口文字](docs/images/rv350-4039-dwm-text.png)
+
 ### 音乐 CD 数字播放与声卡修正
 
 [v0.4.13-cdda-audio 实验预发布](https://github.com/EastCation/qemu-kt600/releases/tag/v0.4.13-cdda-audio)

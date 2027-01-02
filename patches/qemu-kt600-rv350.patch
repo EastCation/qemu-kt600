@@ -2852,10 +2852,10 @@ index 0000000000..c47fd576ac
 +尚未完成所有高级功能的实卡/模拟器逐像素配对验收。
 diff --git a/docs/rv350-vulkan.zh-CN.md b/docs/rv350-vulkan.zh-CN.md
 new file mode 100644
-index 0000000000..c43be32a1b
+index 0000000000..7af1f8416e
 --- /dev/null
 +++ b/docs/rv350-vulkan.zh-CN.md
-@@ -0,0 +1,193 @@
+@@ -0,0 +1,261 @@
 +# RV350 Vulkan 后端开发记录
 +
 +本后端为独立下游实现。客体仍通过 Radeon RV350 寄存器、PM4、RS/US
@@ -2871,6 +2871,19 @@ index 0000000000..c43be32a1b
 +各自半字，避免并行写入覆盖共享字中的另一个像素。
 +点图元包括 GB 点精灵的坐标生成，片段执行四个裁剪矩形的布尔规则。
 +图元暂存数组按需增长并复用。
++
++PM4 `INDX_BUFFER`（`0x33`）同时支持内存到寄存器的传输，按目的
++寄存器区分顶点索引读取与寄存器上传。Longhorn 4039 的 Catalyst 使用
++`0x80000881` 将内存中的顶点程序重复写入 `PVS_UPLOAD_DATA32`。
++此前仅处理索引用途，导致此上传被丢弃，随后顶点程序沿用旧内容，部分
++桌面顶点经 viewport 后超出几十万像素。共享 CP 现在处理递增目的地址、
++单寄存器写入和起始 dword 跳过，并在读取前检查传输上限及寄存器范围。
++回归通过实际三角形输出验证 DMA 上传的顶点程序被执行。
++
++绘制入口接受 `VF_CNTL` 的完整 16 位计数（最多 65,535 项），不再以
++8,192 项为上限丢弃整个绘制。5219 Chess Titans 的棋子绘制中观察到
++11,010–18,828 项的大批次；16/32 位索引回归检查 8,193、18,828 和
++65,535 项的末尾三角形确实写入目标，并检查外侧像素不变。
 +
 +共享顶点解释器支持 `PVS_DST_DUAL_MATH_OP`：第三操作数字编码独立标量
 +指令，按其中的目的分量写入 ATRM 0–3；向量与标量两侧在写回前读取输入。
@@ -2896,6 +2909,11 @@ index 0000000000..c43be32a1b
 +的整数规则；解码后再做纹理过滤。Cube 每面独立寻址，上传前验证完整六面
 +位于 VRAM 中；非有限坐标和零方向不触发无界访问。压缩块的每个字通过
 +实时目标视图读取，因此反馈绘制能看到先前像素改写的端点和选择器。
++5219 Catalyst 对 DXT1 设置宏/微平铺标志，压缩块坐标需要经过平铺
++寻址；直接按线性块解码捕获显存会出现规则条纹。CPU 与 Vulkan 均以
++4×4 压缩块为单位执行平铺，每层按块尺寸确定宏平铺准入、跨度和高度
++对齐。回归使用不同块颜色覆盖 DXT1/3/5 的线性、宏平铺、微平铺及组合
++布局。此行为有客体显存捕获支持，尚未完成实体卡专项平铺测试。
 +UNORM 数值转换使用整数有理数的正确舍入，避免宿主浮点除法允许的误差
 +在最终颜色量化处跨越半码值边界；没有加入按截图拟合的颜色表。
 +
@@ -3049,6 +3067,56 @@ index 0000000000..c43be32a1b
 +同时切换现有 Win7 与 Vista。Vista 的 Aero/鼠标验收继续有效；PCI 模式
 +不作为这两个系统的发行配置。此结论限定于本次交互验收，不代表全部
 +游戏兼容性、全 Vulkan 实现或长期稳定性验证。
++
++2027-01-02：5219 Chess Titans 现场确认两处共享路径问题：超过 8,192 项的
++合法绘制被提前丢弃；带宏/微平铺标志的 DXT 纹理被拒绝后，纹理指令未写回，
++后续 ALU 将原采样坐标输出为颜色。现已移除错误计数门槛，并在 CPU/Vulkan
++中实现压缩块平铺布局及 mip 过渡。两种后端各完成 161 项 RV350 回归，其中
++159 项通过，2 项跳过（POSIX 日志路径、未指定 ROM 的映射测试）；新增的
++DXT 平铺测试扩展至 792 次采样后也分别通过。旧发布 EXE 在大批次末尾三角形
++及 DXT 平铺测试上均按预期失败。完整组合补丁可应用到 `f210851c08`。
++这些结果属于构建、补丁应用及自动回归验证；游戏画面验收另行记录。
++
++继续重绘后仍出现黑块；现场日志确认每帧的 `CLEAR_ZMASK`（0x32）命令被
++忽略。新增 5120 DWORD 的 RV350 ZMASK 清除状态、`ZB_ZMASK_OFFSET/PITCH`
++及 `GB_Z_PEQ_CONFIG` 寄存器，并在深度访问前按 4×4 或 8×8 块将清除值
++写入实际深度图像；CPU 与 Vulkan 使用同一路径。命令作用于片上掩码 RAM，
++不能将其长度当作显存图像大小直接填充。均匀零值及全一值的掩码清除命令
++已处理，其他混合/压缩编码仍会报告未支持；不实现实体芯片的深度压缩码流。
++新增回归覆盖六种深度存储布局、清除后绘制、保留遮挡、再次清除，以及
++未访问区域不被清除命令改写。完整回归随后在 CPU、Vulkan 上各完成 162 项，
++其中 160 项通过、2 项环境跳过；最终增量 checkpatch 无错误或警告。
++
++ZMASK 布局、容量与寄存器含义参考 Mesa `r300_reg.h`、`r300_chipset.h`、
++`r300_texture_desc.c` 及 `r300_emit.c`；实现未移植 Mesa 代码。
++
++5219 随后实际运行 Chess Titans：Vulkan 连续重绘后棋盘纹理、双方棋子及阴影
++可见，未再观察到此前的黑色块状覆盖；Aero 窗框仍正常。通过调试器在绘制
++边界临时切换到 CPU 后重复重绘，同样未观察到上述异常，软件绘制计数增长。
++对照结束已恢复 Vulkan，调试器均已分离；采集期间 guest_errors 日志为空。
++此为同一次 TCG/AGP 客体运行中的后端对照，尚非独立冷启动 CPU 验收，
++也未覆盖完整对局、全部画质选项或长时间稳定性；正式发行版未更新。
++
++2027-01-02，Longhorn 4039：补上 PM4 寄存器 DMA 上传后，在原驱动、
++TCG/AGP、同一磁盘配置下重新启动并开启 DWM，未再出现原来的全屏粉紫/红色
++块状覆盖。侧边栏、任务栏文字仍有破碎，用户同时报告动画卡顿，此时尚未
++通过整体客体验收。CPU/Vulkan 完整回归各 161 项通过、2 项环境跳过；
++另行通过寄存器 DMA 的递增、单寄存器、跳过及非法范围测试。旧发布二进制
++在新增的顶点程序 DMA 三角形测试中未写入目标像素，修复版两种后端均通过。
++
++后续文字定位：4039 的 X8 字形图集显式使用 16×2 微平铺，原实现却把所有
++8 位微平铺纹理强制转换为 8×4，导致字形采样错位。现保留 TX_OFFSET 指定
++的微平铺模式，并允许 X8 的显式 8×4 模式。新增测试逐像素校验两种微平铺
++与宏平铺开关的四种组合，CPU/Vulkan 均通过；修正前二进制在 16×2 模式
++按预期失败。此项记录仅表示像素测试通过，客体文字与动画仍需分别验证。
++包含两项修复的完整 RV350 回归在 CPU/Vulkan 下各 163 项通过、2 项环境
++跳过；KT600 的 8 项回归通过。未以此替代 5219/Vista/Win7 客体验收。
++
++同日修正版再次冷启动 4039：未开启 DWM 的侧边栏时区、数字时钟及任务栏
++Start 文字恢复清晰；执行 `C:\Windows\i386\sbctl.exe start` 后，侧边栏、
++任务栏和 Date and Time Properties 窗口标题仍清晰，全屏色块未重现。
++动画停顿尚未解决。DWM 运行中的一次 15 秒采样新增 1,723 次 Vulkan 提交，
++累计提交耗时增加约 3.44 秒；该采样不是帧率测试，也不能单独确定全部瓶颈。
 diff --git a/hmp-commands.hx b/hmp-commands.hx
 index f0b8d8914c..7a0e8faa29 100644
 --- a/hmp-commands.hx
@@ -16406,10 +16474,10 @@ index 0000000000..d5e5b3564e
 +#endif /* HW_DISPLAY_RV350_3D_REGS_H */
 diff --git a/hw/display/rv350_cp.c b/hw/display/rv350_cp.c
 new file mode 100644
-index 0000000000..ae356b7c9e
+index 0000000000..fec35dea5d
 --- /dev/null
 +++ b/hw/display/rv350_cp.c
-@@ -0,0 +1,385 @@
+@@ -0,0 +1,445 @@
 +/*
 + * ATI RV350 command processor and PM4 decoder
 + *
@@ -16430,6 +16498,7 @@ index 0000000000..ae356b7c9e
 +#include "rv350_3d.h"
 +#include "rv350_3d_regs.h"
 +#include "rv350_2d.h"
++#include "qemu/bswap.h"
 +#include "qemu/log.h"
 +
 +#define RV350_CP_CSQ_MODE_SHIFT      28
@@ -16506,6 +16575,61 @@ index 0000000000..ae356b7c9e
 +           op == RV350_PM4_3D_DRAW_IMMD_2 ||
 +           op == RV350_PM4_3D_DRAW_INDX_2 ||
 +           op == RV350_PM4_3D_DRAW_128;
++}
++
++/*
++ * INDX_BUFFER also transfers GPU memory to registers. Catalyst on Longhorn
++ * 4039 uses destination 0x881 (PVS_UPLOAD_DATA32), with ONE_REG_WR set, to
++ * upload vertex programs. Only destination 0x810 is the vertex-index port;
++ * keep the historical zero-destination index form accepted by this model.
++ */
++static void rv350_cp_load_registers(RV350State *s, const uint32_t *p,
++                                    uint32_t count)
++{
++    uint32_t reg, skip, ndw;
++    uint64_t addr, end;
++    bool one;
++    g_autofree uint8_t *data = NULL;
++
++    if (count != 3) {
++        goto invalid;
++    }
++    reg = (p[0] & 0xffffu) * 4u;
++    skip = (p[0] >> 16) & 0x3fffu;
++    ndw = p[2];
++    one = p[0] & (1u << 31);
++    /* Bound DMA work just as for an indirect command buffer. */
++    if ((p[0] & (1u << 30)) || skip > ndw ||
++        ndw > RV350_CP_IB_MAX_DWORDS || (p[1] & 3u)) {
++        goto invalid;
++    }
++    addr = (uint64_t)p[1] + skip * 4u;
++    ndw -= skip;
++    end = (uint64_t)reg + (one ? 4u : (uint64_t)ndw * 4u);
++    if (reg >= RV350_MMIO_SIZE || end > RV350_MMIO_SIZE ||
++        addr + (uint64_t)ndw * 4u > (1ULL << 32)) {
++        goto invalid;
++    }
++    if (!ndw) {
++        return;
++    }
++    data = g_malloc((size_t)ndw * 4u);
++    if (rv350_gpu_read(s, addr, data, (size_t)ndw * 4u) != 0) {
++        s->cp.faults++;
++        qemu_log_mask(LOG_GUEST_ERROR,
++                      "rv350-cp: register DMA fetch fault at 0x%" PRIx64 "\n",
++                      addr);
++        return;
++    }
++    for (uint32_t i = 0; i < ndw; i++) {
++        rv350_cp_reg_write(s, reg + (one ? 0u : i * 4u),
++                           ldl_le_p(data + i * 4u));
++    }
++    return;
++
++invalid:
++    s->cp.faults++;
++    qemu_log_mask(LOG_GUEST_ERROR, "rv350-cp: invalid register DMA packet\n");
 +}
 +
 +/*
@@ -16633,6 +16757,10 @@ index 0000000000..ae356b7c9e
 +                                  count > 2 ? payload[2] : 0,
 +                                  count > 3 ? payload[3] : 0);
 +                }
++            } else if (op == RV350_PM4_INDX_BUFFER &&
++                       (count != 3 || ((payload[0] & 0xffffu) != 0 &&
++                                       (payload[0] & 0xffffu) != 0x810))) {
++                rv350_cp_load_registers(s, payload, count);
 +            } else if (op == RV350_PM4_3D_LOAD_VBPNTR ||
 +                       op == RV350_PM4_3D_CLEAR_ZMASK ||
 +                       rv350_cp_is_3d_draw(op) ||
@@ -22164,10 +22292,10 @@ index 0000000000..da10297e91
 +#endif /* HW_DISPLAY_RV350_REGS_H */
 diff --git a/hw/display/rv350_tex.c b/hw/display/rv350_tex.c
 new file mode 100644
-index 0000000000..463acb81cc
+index 0000000000..097f1c2c39
 --- /dev/null
 +++ b/hw/display/rv350_tex.c
-@@ -0,0 +1,712 @@
+@@ -0,0 +1,710 @@
 +/*
 + * ATI RV350 texture address translation, format decode and sampling.
 + *
@@ -22261,15 +22389,13 @@ index 0000000000..463acb81cc
 +    desc->height = ((size >> RV350_3D_TX_SIZE_HEIGHT_SHIFT) &
 +                    RV350_3D_TX_SIZE_HEIGHT_MASK) + 1u;
 +    desc->macro = !!(offset & RV350_3D_TX_OFFSET_MACRO_TILE);
++    /* X8 glyph atlases also use the explicitly selected 16x2 microtiles. */
 +    desc->micro = (offset >> 3) & 3u;
 +    if (desc->cube && desc->width != desc->height) {
 +        return false;
 +    }
-+    if (desc->micro == 3 || (desc->micro == 2 && desc->bpp != 2)) {
++    if (desc->micro == 3 || (desc->micro == 2 && desc->bpp > 2)) {
 +        return false;
-+    }
-+    if (desc->micro && desc->bpp == 1) {
-+        desc->micro = 2; /* Eight X8 texels per row, four rows per tile. */
 +    }
 +    desc->levels = (size >> RV350_3D_TX_SIZE_MAX_MIP_SHIFT) &
 +                   RV350_3D_TX_SIZE_MAX_MIP_MASK;
@@ -64599,10 +64725,10 @@ index 0000000000..f329f05727
 +};
 diff --git a/tests/qtest/rv350-test.c b/tests/qtest/rv350-test.c
 new file mode 100644
-index 0000000000..044b5628fd
+index 0000000000..c36210f3c1
 --- /dev/null
 +++ b/tests/qtest/rv350-test.c
-@@ -0,0 +1,8230 @@
+@@ -0,0 +1,8337 @@
 +/*
 + * QTest coverage for the RV350 (Radeon 9600 Pro) PCI device, phase 1.
 + *
@@ -69021,6 +69147,48 @@ index 0000000000..044b5628fd
 +    qtest_quit(qts);
 +}
 +
++static void test_cp_register_dma(void)
++{
++    QTestState *qts = rv350_test_start();
++    const uint32_t data_base = RV350_TEST_VRAM_BASE + 0x1710000;
++    uint32_t data[3] = { 0x11111111, 0x22222222, 0x33333333 };
++    uint32_t ring[64], dma[3];
++    int n = 0;
++
++    rv350_memwrite(qts, data_base, data, sizeof(data));
++    dma[0] = (1u << 16) | (RV350_REG_BIOS_0 / 4);
++    dma[1] = data_base;
++    dma[2] = 3;
++    rv350_cp_append3(ring, &n, 0x33, dma, 3);
++    rv350_test_run_ring(qts, ring, n, 0x1720000, 6);
++    g_assert_cmphex(qtest_readl(qts, RV350_TEST_MMIO_BASE + RV350_REG_BIOS_0),
++                    ==, data[1]);
++    g_assert_cmphex(qtest_readl(qts, RV350_TEST_MMIO_BASE +
++                              RV350_REG_BIOS_0 + 4),
++                    ==, data[2]);
++
++    n = 0;
++    dma[0] = (1u << 31) | (RV350_REG_BIOS_0 / 4);
++    rv350_cp_append3(ring, &n, 0x33, dma, 3);
++    rv350_test_run_ring(qts, ring, n, 0x1720000, 6);
++    g_assert_cmphex(qtest_readl(qts, RV350_TEST_MMIO_BASE + RV350_REG_BIOS_0),
++                    ==, data[2]);
++
++    /* A register range crossing MMIO must not perform a partial transfer. */
++    n = 0;
++    dma[0] = 0xffff;
++    rv350_cp_append3(ring, &n, 0x33, dma, 3);
++    dma[0] = (4u << 16) | (RV350_REG_BIOS_0 / 4);
++    rv350_cp_append3(ring, &n, 0x33, dma, 3);
++    dma[0] = RV350_REG_BIOS_0 / 4;
++    dma[2] = 0x100001;
++    rv350_cp_append3(ring, &n, 0x33, dma, 3);
++    rv350_test_run_ring(qts, ring, n, 0x1720000, 6);
++    g_assert_cmphex(qtest_readl(qts, RV350_TEST_MMIO_BASE + RV350_REG_BIOS_0),
++                    ==, data[2]);
++    qtest_quit(qts);
++}
++
 +static void test_cp_wait_for_idle(void)
 +{
 +    QTestState *qts = rv350_test_start();
@@ -69371,7 +69539,7 @@ index 0000000000..044b5628fd
 +    qtest_quit(qts);
 +}
 +
-+static void rv350_test_vertex_program(bool direct)
++static void rv350_test_vertex_program(unsigned mode)
 +{
 +    QTestState *qts = rv350_test_start();
 +    const uint32_t ring_off = 0x1820000;
@@ -69437,7 +69605,7 @@ index 0000000000..044b5628fd
 +                     (6u << 21) | 64);
 +    rv350_cp_append0(ring, &n, RV350_REG_VAP_PVS_CNTL_1, 1u << 20);
 +    rv350_cp_append0(ring, &n, RV350_REG_VAP_PVS_CNTL_2, 0);
-+    if (direct) {
++    if (mode == 1) {
 +        uint32_t interleaved[15];
 +
 +        rv350_cp_append0(ring, &n, RV350_REG_VAP_PVS_UPLOAD_ADDR, 0);
@@ -69458,6 +69626,20 @@ index 0000000000..044b5628fd
 +        rv350_cp_append0(ring, &n, 0x20c4, 0x0505);
 +        rv350_cp_append0(ring, &n, 0x20c8, pos_base);
 +        rv350_cp_append0(ring, &n, 0x20c0, 0xffff0021);
++    } else if (mode == 2) {
++        const uint32_t program_off = 0x1510000;
++        uint32_t dma[3] = { 0x80000881,
++                            RV350_TEST_VRAM_BASE + program_off, 8 };
++
++        rv350_memwrite(qts, dma[1], vs, sizeof(vs));
++        rv350_cp_append0(ring, &n, RV350_REG_VAP_PVS_UPLOAD_ADDR, 0);
++        rv350_cp_append3(ring, &n, 0x33, dma, 3);
++        rv350_test_pvs_upload(ring, &n, 512, constant, 4);
++        load[0] = 2;
++        load[1] = 0x01010404u;
++        load[2] = pos_base;
++        load[3] = col_base;
++        rv350_cp_append3(ring, &n, 0x2f, load, 4);
 +    } else {
 +        rv350_test_pvs_upload(ring, &n, 0, vs, 8);
 +        rv350_test_pvs_upload(ring, &n, 512, constant, 4);
@@ -69485,6 +69667,11 @@ index 0000000000..044b5628fd
 +static void test_3d_vertex_program_interleaved(void)
 +{
 +    rv350_test_vertex_program(true);
++}
++
++static void test_3d_vertex_program_dma(void)
++{
++    rv350_test_vertex_program(2);
 +}
 +
 +static void test_3d_lines(void)
@@ -70411,6 +70598,49 @@ index 0000000000..044b5628fd
 +    rv350_test_gpu_draws(qts, 5);
 +    qtest_quit(qts);
 +    g_assert_cmpuint(errors, ==, 0);
++}
++
++static void test_3d_texture_x8_tiled(void)
++{
++    QTestState *qts = rv350_test_start();
++    const float coords[4][4] = {
++        { 0, 0, 0, 0 }, { 1, 0, 0, 0 },
++        { 1, 1, 0, 0 }, { 0, 1, 0, 0 },
++    };
++    uint8_t image[128 * 128];
++    uint32_t output[128 * 128];
++
++    /* X8 glyphs must retain the microtile mode selected by TX_OFFSET. */
++    for (unsigned macro = 0; macro < 2; macro++) {
++        for (unsigned micro = 1; micro <= 2; micro++) {
++            g_test_message("X8 texture macro=%u micro=%u", macro, micro);
++            for (unsigned y = 0; y < 128; y++) {
++                for (unsigned x = 0; x < 128; x++) {
++                    unsigned at = rv350_test_tile(x, y, 128, macro, micro);
++
++                    image[at] = (x * 17 + y * 43 + 19) & 255;
++                }
++            }
++            rv350_memwrite(qts, RV350_TEST_VRAM_BASE + 0x1502000,
++                           image, sizeof(image));
++            rv350_test_texture_quad_offset(qts, 0,
++                                            127 | (127u << 11), 0x0a12,
++                                            coords, 128,
++                                            (macro << 2) | (micro << 3));
++            qtest_memread(qts, RV350_TEST_VRAM_BASE + 0x1400000,
++                          output, sizeof(output));
++            for (unsigned y = 0; y < 128; y++) {
++                for (unsigned x = 0; x < 128; x++) {
++                    uint32_t value = (x * 17 + y * 43 + 19) & 255;
++
++                    g_assert_cmphex(output[y * 128 + x], ==,
++                                    value * 0x01010101u);
++                }
++            }
++        }
++    }
++    rv350_test_gpu_draws(qts, 4);
++    qtest_quit(qts);
 +}
 +
 +static void rv350_test_dxt(unsigned format)
@@ -72708,6 +72938,7 @@ index 0000000000..044b5628fd
 +    qtest_add_func("/rv350/cp/resync", test_cp_resync);
 +    qtest_add_func("/rv350/cp/errors", test_cp_errors);
 +    qtest_add_func("/rv350/cp/packet1-packet2", test_cp_packet1_packet2);
++    qtest_add_func("/rv350/cp/register-dma", test_cp_register_dma);
 +    qtest_add_func("/rv350/cp/wait-for-idle", test_cp_wait_for_idle);
 +    qtest_add_func("/rv350/cp/vertex-address", test_cp_vertex_address);
 +    qtest_add_func("/rv350/3d/triangle-embedded",
@@ -72721,6 +72952,7 @@ index 0000000000..044b5628fd
 +    qtest_add_func("/rv350/3d/vertex-program", test_3d_vertex_program);
 +    qtest_add_func("/rv350/3d/vertex-program-interleaved",
 +                   test_3d_vertex_program_interleaved);
++    qtest_add_func("/rv350/3d/vertex-program-dma", test_3d_vertex_program_dma);
 +    qtest_add_func("/rv350/3d/triangle-strip", test_3d_triangle_strip);
 +    qtest_add_func("/rv350/3d/lines", test_3d_lines);
 +    qtest_add_func("/rv350/3d/line-cliprect", test_3d_line_cliprect);
@@ -72733,6 +72965,7 @@ index 0000000000..044b5628fd
 +    qtest_add_func("/rv350/3d/clip-near", test_3d_clip_near);
 +    qtest_add_func("/rv350/3d/us-multinode", test_3d_us_multinode);
 +    qtest_add_func("/rv350/3d/texture-mipmap", test_3d_texture_mipmap);
++    qtest_add_func("/rv350/3d/texture-x8-tiled", test_3d_texture_x8_tiled);
 +    for (unsigned i = 0; i < ARRAY_SIZE(rv350_probe_textures); i++) {
 +        g_autofree char *name = g_strdup_printf(
 +            "/rv350/3d/texture-physical-%u", rv350_probe_textures[i].api_format);
