@@ -12,13 +12,25 @@
 
 ## 状态
 
-### RV350 / Vista 与 Windows 7 Aero
+### RV350 通用包 / Longhorn 5219、Vista 与 Windows 7
 
-[RV350-Release](https://github.com/EastCation/qemu-kt600/releases/tag/RV350-Release)
-提供 WHPX + AGP RV350 + Vulkan 的 Windows x64 运行包、完整对应源码及组合补丁。
-Vista 与 Win7 的 Aero 均已由用户确认正常。Win7 入口包含配套 VMware 接口
-兼容设置；两个入口使用持久差分盘，保留原始 VHD。
+[RV350 通用发行包](https://github.com/EastCation/qemu-kt600/releases/tag/RV350-Universal-20270102)
+提供 TCG/WHPX + AGP RV350 + CPU/Vulkan 的 Windows x64 运行包、完整对应源码及组合补丁。
+此前 [RV350-Release](https://github.com/EastCation/qemu-kt600/releases/tag/RV350-Release)
+的 Vista 与 Win7 Aero 均已由用户确认正常。Win7 入口包含配套 VMware 接口
+兼容设置。
 用法、验证范围与限制见 [RV350 发行说明](docs/rv350-release.zh-CN.md)。
+
+2027-01-02 通用包已加入 Longhorn 5219 TCG 入口、CPU/Vulkan 选择，以及
+Chess Titans 的大批次绘制、DXT 块平铺与 ZMASK 深度清除修复。新启动器默认
+直接读写自备 `hdd.vhd`，不自动创建备份或差分盘；仍可指定已有 qcow2。
+旧版下载与通用包的区别、升级方法见 [运行说明](packaging/rv350/README-RV350.zh-CN.md)。
+以下为本次 Longhorn 5219 TCG/AGP 实测，Vulkan 与 CPU 重绘均未再观察到
+原渐变棋盘、棋子缺失及黑块；尚未覆盖完整对局或长期稳定性。
+
+![RV350 在 Longhorn 5219 中以 Vulkan 运行 Chess Titans](docs/images/rv350-5219-chess-vulkan.png)
+
+![同一 5219 客体临时切换 CPU 渲染后的 Chess Titans](docs/images/rv350-5219-chess-cpu.png)
 
 ### 音乐 CD 数字播放与声卡修正
 

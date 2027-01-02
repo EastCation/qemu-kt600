@@ -85,12 +85,28 @@ def main():
     for name in ('COPYING','COPYING.LIB'):
         copy(src/name,pkg/'licenses'/name)
     copy(repo/'NOTICE.md',pkg/'licenses/PROJECT-NOTICE.md')
-    for name in ('Run-RV350.cmd','Run-Vista.cmd','Run-Win7.cmd','README-RV350.zh-CN.md'):
+    for name in ('Run-RV350.cmd','Run-Vista.cmd','Run-Win7.cmd',
+                 'Run-Longhorn5219.cmd','README-RV350.zh-CN.md'):
         copy(Path(__file__).parent/name,pkg/name)
         if name.endswith('.cmd'):
             p = pkg/name
             p.write_bytes(p.read_bytes().replace(b'\r\n',b'\n').replace(b'\n',b'\r\n'))
     copy(patch,pkg/'source'/patch.name)
+    root_readme = pkg/'README-RV350.zh-CN.md'
+    root_readme.write_text(root_readme.read_text(encoding='utf-8').replace(
+        '(../../docs/images/', '(docs/images/'),encoding='utf-8')
+    copy(repo/'docs/rv350-release.zh-CN.md',pkg/'docs/rv350-release.zh-CN.md')
+    copy(repo/'docs/rv350-vulkan.zh-CN.md',pkg/'docs/rv350-vulkan.zh-CN.md')
+    for name in ('rv350-5219-chess-vulkan.png','rv350-5219-chess-cpu.png'):
+        copy(repo/'docs/images'/name,pkg/'docs/images'/name)
+    readme = pkg/'docs/README-RV350.zh-CN.md'
+    copy(pkg/'README-RV350.zh-CN.md',readme)
+    readme.write_text(readme.read_text(encoding='utf-8').replace(
+        '(docs/images/', '(images/'),encoding='utf-8')
+    release_doc = pkg/'docs/rv350-release.zh-CN.md'
+    release_doc.write_text(release_doc.read_text(encoding='utf-8').replace(
+        '../packaging/rv350/README-RV350.zh-CN.md', 'README-RV350.zh-CN.md'),
+        encoding='utf-8')
     copy(repo/'patches/seaawardbios-kt600.patch',pkg/'source/seaawardbios-kt600.patch')
     for name in ('config-host.mak','config.status','qemu-version.h'):
         copy(src/'build'/name,pkg/'source'/name)
@@ -116,12 +132,14 @@ No proprietary GPU ROM, guest disk, guest driver, or Windows image is bundled.
 ''')
     exe_hash = sha(runtime/'qemu-system-x86_64.exe')
     assert exe_hash == sha(args.qemu)
-    (pkg/'BUILD-INFO.txt').write_text(f'''RV350-Release
+    (pkg/'BUILD-INFO.txt').write_text(f'''RV350 Universal - 2027-01-02
 Base: QEMU v11.2.0-rc3 f210851c08
 Source tree: {args.tree}
 QEMU executable SHA256: {exe_hash}
 Tested executable copied without stripping or relinking.
-WHPX CPU; RV350 Vulkan rasterization; SDL software presentation by default.
+Longhorn 5219: TCG; Vista/Windows 7: WHPX. RV350 Vulkan by default.
+CPU rasterization selectable; AGP and SDL software presentation by default.
+User-provided disk opened directly; no automatic backup or overlay creation.
 CPU vertex/2D/scanout paths and unsupported-state fallbacks remain.
 Source retains existing platform, audio, NV31, Voodoo3, and printer experiments.
 PPPoE remains a separate optional patch, not compiled into this executable.

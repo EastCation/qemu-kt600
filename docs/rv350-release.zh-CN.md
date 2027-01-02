@@ -1,4 +1,31 @@
-# RV350-Release
+# RV350 通用包 — 2027-01-02
+
+本次通用包包含 Chess Titans 修复；下方保留 2027-01-01 `RV350-Release`
+的历史验证范围。旧 GitHub 资产不自动代表本次构建。
+
+## Longhorn 5219 / Chess Titans
+
+新增 TCG 入口 `Run-Longhorn5219.cmd`，保留 Vista/Win7 WHPX 入口；所有入口
+使用 AGP，默认 Vulkan，可通过 `RV350_RENDERER=off` 选择 CPU 光栅。
+默认直接读写自备 `hdd.vhd`，不创建备份或差分盘；旧差分盘用户须显式指定
+`RV350_DISK` 和 `RV350_DISK_FORMAT=qcow2`，详见
+[运行说明](../packaging/rv350/README-RV350.zh-CN.md)。
+
+修复三处共享路径：移除 8192 项的错误绘制上限，实现 DXT1/3/5 压缩块平铺
+及 mip 过渡，处理均匀 ZMASK 清除命令并在深度块访问前落实清除值。
+CPU、Vulkan 各完成 162 项回归：160 项通过，2 项环境跳过（POSIX 日志路径、
+未提供 ROM）；DXT 测试含 792 次采样。组合补丁通过基线应用及 checkpatch。
+
+![5219 TCG/AGP，Vulkan 重绘后的 Chess Titans](images/rv350-5219-chess-vulkan.png)
+
+![同次客体运行临时切换 CPU 后重绘](images/rv350-5219-chess-cpu.png)
+
+本次观察到棋盘纹理、双方棋子及阴影恢复，重绘后未再出现旧黑块，Aero 窗框
+正常。CPU 对照通过调试器在绘制边界临时切换，已恢复 Vulkan；不等于独立
+CPU 冷启动验收。未覆盖完整对局、全部画质或长期稳定性，Vista/Win7 本次
+未重新完整验收。混合 ZMASK/硬件压缩码流等状态仍未实现。
+
+## 原 RV350-Release 验证记录
 
 2027-01-01，独立下游 QEMU v11.2.0-rc3（`f210851c08`）的 RV350 运行包。
 Vista 与 Windows 7 的 Aero 已由用户分别确认正常，均采用 WHPX + AGP RV350。

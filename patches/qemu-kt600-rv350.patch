@@ -5070,7 +5070,7 @@ index 9d61283542..df57d06b6f 100644
  }
  
 diff --git a/hw/display/Kconfig b/hw/display/Kconfig
-index 060274b1e6..9d0508d0ee 100644
+index 060274b1e6..fd804653ff 100644
 --- a/hw/display/Kconfig
 +++ b/hw/display/Kconfig
 @@ -137,6 +137,22 @@ config ATI_VGA
@@ -5109,7 +5109,7 @@ index 060274b1e6..9d0508d0ee 100644
 +    select DDC
 +    select VGA
 diff --git a/hw/display/meson.build b/hw/display/meson.build
-index d8b4e121fe..4042fa35c0 100644
+index d8b4e121fe..2420559c68 100644
 --- a/hw/display/meson.build
 +++ b/hw/display/meson.build
 @@ -64,6 +64,84 @@ system_ss.add(when: 'CONFIG_XLNX_DISPLAYPORT', if_true: files('xlnx_dp.c'))
@@ -11319,10 +11319,10 @@ index 0000000000..34d6c95931
 +}
 diff --git a/hw/display/rv350.frag b/hw/display/rv350.frag
 new file mode 100644
-index 0000000000..e4eb89c7a3
+index 0000000000..a5b72bbae7
 --- /dev/null
 +++ b/hw/display/rv350.frag
-@@ -0,0 +1,675 @@
+@@ -0,0 +1,678 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
 +#version 450
 +#extension GL_GOOGLE_include_directive : require
@@ -11442,9 +11442,11 @@ index 0000000000..e4eb89c7a3
 +    return (v << uvec3(3,2,3)) | (v >> uvec3(2,4,2));
 +}
 +
-+vec4 dxtTexel(uint n, uvec2 p, uint format, uint faceOffset, uint pitch)
++vec4 dxtTexel(uint n, uvec2 p, uint format, uint faceOffset, uint pitch,
++              bool macro)
 +{
-+    uint addr = faceOffset + (p.y/4u)*pitch + (p.x/4u)*img[n+3u];
++    uint addr = faceOffset + tiledAddress(p/4u, pitch, img[n+3u],
++                                          macro, img[n+6u]);
 +    uint color = addr + (format == 15u ? 0u : 8u);
 +    uint endpoints = textureWord(n, color);
 +    uint c0 = endpoints & 65535u, c1 = endpoints >> 16u;
@@ -11493,7 +11495,8 @@ index 0000000000..e4eb89c7a3
 +    uint faceOffset = img[m] + face*img[m+2u];
 +    vec4 color;
 +    if (format >= 15u && format <= 17u) {
-+        color = dxtTexel(n, uvec2(ip), format, faceOffset, img[m+1u]);
++        color = dxtTexel(n, uvec2(ip), format, faceOffset, img[m+1u],
++                         img[m+3u] != 0u);
 +    } else {
 +        uint addr = faceOffset + tiledAddress(uvec2(ip), img[m+1u], img[n+3u],
 +                                              img[m+3u] != 0u, img[n+6u]);
@@ -14165,10 +14168,10 @@ index 0000000000..bf8634b533
 +#endif /* HW_DISPLAY_RV350_2D_H */
 diff --git a/hw/display/rv350_3d.c b/hw/display/rv350_3d.c
 new file mode 100644
-index 0000000000..558909f007
+index 0000000000..b167c46107
 --- /dev/null
 +++ b/hw/display/rv350_3d.c
-@@ -0,0 +1,1707 @@
+@@ -0,0 +1,1745 @@
 +/*
 + * ATI RV350 3D engine.
 + *
@@ -14190,8 +14193,6 @@ index 0000000000..558909f007
 +#include "rv350_tex.h"
 +#include "rv350_pixel.h"
 +#include "qemu/log.h"
-+
-+#define RV350_3D_MAX_TRIANGLES 2048
 +
 +static bool rv350_3d_in_range(uint32_t addr, uint32_t base, unsigned count)
 +{
@@ -14950,7 +14951,11 @@ index 0000000000..558909f007
 +                      r->coloroffset[0], r->colorpitch[0], vf);
 +    }
 +
-+    if (!count || count > RV350_3D_MAX_TRIANGLES * 4u) {
++    /*
++     * VF_CNTL already bounds the vertex/index count to 16 bits.  Games can
++     * submit more than 8192 indices in a single legal draw.
++     */
++    if (!count) {
 +        r->unsupported++;
 +        return;
 +    }
@@ -15111,6 +15116,24 @@ index 0000000000..558909f007
 +    }
 +
 +    switch (op) {
++    case RV350_PM4_3D_CLEAR_ZMASK:
++        /*
++         * RV350 has 5120 dwords of ZMASK RAM, separate from framebuffer RAM.
++         * Uniform zero marks sixteen depth blocks as cleared; all ones marks
++         * them as uncompressed. Materialize cleared blocks on depth access.
++         */
++        if (count != 3 || payload[0] > RV350_3D_ZMASK_DWORDS ||
++            payload[1] > RV350_3D_ZMASK_DWORDS - payload[0] ||
++            (payload[2] != 0 && payload[2] != UINT32_MAX)) {
++            r->unsupported++;
++            qemu_log_mask(LOG_GUEST_ERROR, "rv350-3d: invalid or unsupported "
++                          "CLEAR_ZMASK packet\n");
++            return;
++        }
++        for (unsigned i = 0; i < payload[1]; i++) {
++            r->zmask_clear[payload[0] + i] = payload[2] ? 0 : UINT16_MAX;
++        }
++        break;
 +    case RV350_PM4_3D_LOAD_VBPNTR: {
 +        unsigned n = payload[0] & 0x1fu;
 +        unsigned expected = 1 + n + (n + 1u) / 2u;
@@ -15364,6 +15387,9 @@ index 0000000000..558909f007
 +    case RV350_3D_ZB_DEPTHPITCH:
 +    case RV350_3D_ZB_DEPTHCLEARVALUE:
 +    case RV350_3D_ZB_BW_CNTL:
++    case RV350_3D_ZB_ZMASK_OFFSET:
++    case RV350_3D_ZB_ZMASK_PITCH:
++    case RV350_3D_GB_Z_PEQ_CONFIG:
 +        return true;
 +    default:
 +        return false;
@@ -15550,6 +15576,12 @@ index 0000000000..558909f007
 +        return r->zb_depthclearvalue;
 +    case RV350_3D_ZB_BW_CNTL:
 +        return r->zb_bw_cntl;
++    case RV350_3D_ZB_ZMASK_OFFSET:
++        return r->zb_zmask_offset;
++    case RV350_3D_ZB_ZMASK_PITCH:
++        return r->zb_zmask_pitch;
++    case RV350_3D_GB_Z_PEQ_CONFIG:
++        return r->gb_z_peq_config;
 +    default:
 +        break;
 +    }
@@ -15853,6 +15885,15 @@ index 0000000000..558909f007
 +    case RV350_3D_ZB_BW_CNTL:
 +        r->zb_bw_cntl = value;
 +        break;
++    case RV350_3D_ZB_ZMASK_OFFSET:
++        r->zb_zmask_offset = value;
++        break;
++    case RV350_3D_ZB_ZMASK_PITCH:
++        r->zb_zmask_pitch = value;
++        break;
++    case RV350_3D_GB_Z_PEQ_CONFIG:
++        r->gb_z_peq_config = value;
++        break;
 +    default:
 +        for (i = 0; i < 3; i++) {
 +            if (addr == RV350_3D_SE_VPORT_XSCALE + i * 8u) {
@@ -15878,10 +15919,10 @@ index 0000000000..558909f007
 +}
 diff --git a/hw/display/rv350_3d.h b/hw/display/rv350_3d.h
 new file mode 100644
-index 0000000000..319a7209ae
+index 0000000000..66f5bbbfd0
 --- /dev/null
 +++ b/hw/display/rv350_3d.h
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,140 @@
 +/*
 + * ATI RV350 3D engine state.
 + *
@@ -15908,6 +15949,7 @@ index 0000000000..319a7209ae
 +#define RV350_3D_MAX_US_TEX       32
 +#define RV350_3D_MAX_PFS_PARAMS   32
 +#define RV350_3D_MAX_PVS_VECTORS  1536
++#define RV350_3D_ZMASK_DWORDS     5120
 +
 +typedef struct RV3503DState {
 +    uint32_t vap_cntl;
@@ -15982,6 +16024,10 @@ index 0000000000..319a7209ae
 +    uint32_t zb_depthpitch;
 +    uint32_t zb_bw_cntl;
 +    uint32_t zb_depthclearvalue;
++    uint32_t zb_zmask_offset;
++    uint32_t zb_zmask_pitch;
++    uint32_t gb_z_peq_config;
++    uint16_t zmask_clear[RV350_3D_ZMASK_DWORDS];
 +    uint32_t shade_model;
 +    uint32_t su_cull_mode;
 +    uint32_t rs_count;
@@ -16019,10 +16065,10 @@ index 0000000000..319a7209ae
 +#endif /* HW_DISPLAY_RV350_3D_H */
 diff --git a/hw/display/rv350_3d_regs.h b/hw/display/rv350_3d_regs.h
 new file mode 100644
-index 0000000000..7ed8b52759
+index 0000000000..6b058db69c
 --- /dev/null
 +++ b/hw/display/rv350_3d_regs.h
-@@ -0,0 +1,317 @@
+@@ -0,0 +1,320 @@
 +/*
 + * ATI RV350 3D register and packet definitions used by the software pipeline.
 + *
@@ -16261,6 +16307,9 @@ index 0000000000..7ed8b52759
 +#define RV350_3D_ZB_DEPTHCLEARVALUE         0x4f28
 +#define RV350_3D_ZB_BW_CNTL                0x4f1c
 +#define RV350_3D_ZB_CB_CLEAR               (1u << 5)
++#define RV350_3D_ZB_ZMASK_OFFSET           0x4f30
++#define RV350_3D_ZB_ZMASK_PITCH            0x4f34
++#define RV350_3D_GB_Z_PEQ_CONFIG           0x4028
 +
 +#define RV350_3D_ZB_STENCIL_ENABLE          (1u << 0)
 +#define RV350_3D_ZB_Z_ENABLE                (1u << 1)
@@ -16342,10 +16391,10 @@ index 0000000000..7ed8b52759
 +#endif /* HW_DISPLAY_RV350_3D_REGS_H */
 diff --git a/hw/display/rv350_cp.c b/hw/display/rv350_cp.c
 new file mode 100644
-index 0000000000..2b29137d17
+index 0000000000..a910e1ddb6
 --- /dev/null
 +++ b/hw/display/rv350_cp.c
-@@ -0,0 +1,382 @@
+@@ -0,0 +1,383 @@
 +/*
 + * ATI RV350 command processor and PM4 decoder
 + *
@@ -16568,6 +16617,7 @@ index 0000000000..2b29137d17
 +                                  count > 3 ? payload[3] : 0);
 +                }
 +            } else if (op == RV350_PM4_3D_LOAD_VBPNTR ||
++                       op == RV350_PM4_3D_CLEAR_ZMASK ||
 +                       rv350_cp_is_3d_draw(op) ||
 +                       op == RV350_PM4_INDX_BUFFER) {
 +                rv350_3d_packet3(s, op, payload, count);
@@ -18432,10 +18482,10 @@ index 0000000000..2d9c9ddb3b
 +type_init(rv350_register_types)
 diff --git a/hw/display/rv350_pixel.c b/hw/display/rv350_pixel.c
 new file mode 100644
-index 0000000000..9a75809ca8
+index 0000000000..83103a0d2a
 --- /dev/null
 +++ b/hw/display/rv350_pixel.c
-@@ -0,0 +1,1162 @@
+@@ -0,0 +1,1217 @@
 +/*
 + * ATI RV350 fragment and per-pixel processing foundation.
 + *
@@ -19276,6 +19326,58 @@ index 0000000000..9a75809ca8
 +    }
 +}
 +
++bool rv350_depth_materialize(RV350State *s, int x0, int y0, int x1, int y1)
++{
++    RV3503DState *r = &s->r3d;
++    unsigned block = (r->gb_z_peq_config & 1) ? 8 : 4;
++    unsigned tile = 4 * block;
++    unsigned pitch = r->zb_depthpitch & 0x3ffcu;
++    unsigned mask_pitch = r->zb_zmask_pitch & 0x3fffu;
++    unsigned columns = DIV_ROUND_UP(mask_pitch, tile);
++    uint32_t clear = cpu_to_le32(r->zb_depthclearvalue);
++    uint64_t base = r->zb_depthoffset & ~31u;
++
++    if ((r->zb_bw_cntl & 12u) != 12u || !columns ||
++        (r->zb_format & 15u) != RV350_3D_ZB_FORMAT_24Z8S) {
++        return true;
++    }
++    if (x0 < 0 || y0 < 0 || x1 > pitch || y1 > 8192 ||
++        x1 < x0 || y1 < y0) {
++        return false;
++    }
++    /*
++     * Mesa r300 describes one ZMASK dword as 4x4 compression blocks on
++     * a single Z pipe. Only uniform clear/uncompressed commands are accepted;
++     * the per-block bit order here is private bookkeeping, not a RAM encoding.
++     */
++    for (unsigned y = y0 / block; y < DIV_ROUND_UP(y1, block); y++) {
++        for (unsigned x = x0 / block; x < DIV_ROUND_UP(x1, block); x++) {
++            uint64_t index = (r->zb_zmask_offset & 0x7fff0u) +
++                             (uint64_t)(y / 4) * columns + x / 4;
++            unsigned bit = 1u << ((y % 4) * 4 + x % 4);
++
++            if (index >= RV350_3D_ZMASK_DWORDS ||
++                !(r->zmask_clear[index] & bit)) {
++                continue;
++            }
++            for (unsigned by = y * block; by < (y + 1) * block; by++) {
++                for (unsigned bx = x * block;
++                     bx < MIN((x + 1) * block, pitch); bx++) {
++                    uint64_t addr = base + rv350_tiled_offset(
++                        pitch * 4, 4, r->zb_depthpitch & (1u << 16),
++                        (r->zb_depthpitch >> 17) & 3u, bx, by);
++
++                    if (rv350_gpu_write(s, addr, &clear, 4) != 0) {
++                        return false;
++                    }
++                }
++            }
++            r->zmask_clear[index] &= ~bit;
++        }
++    }
++    return true;
++}
++
 +static bool rv350_pixel_depth_stencil(RV350State *s, int x, int y, float z,
 +                                      bool front)
 +{
@@ -19320,6 +19422,9 @@ index 0000000000..9a75809ca8
 +        return rv350_gpu_write(s, addr, &clear, bpp) == 0;
 +    }
 +
++    if (!rv350_depth_materialize(s, x, y, x + 1, y + 1)) {
++        return false;
++    }
 +    addr = base + rv350_tiled_offset(pitch * bpp, bpp,
 +                                    !!(r->zb_depthpitch & (1u << 16)),
 +                                    (r->zb_depthpitch >> 17) & 3u, x, y);
@@ -19600,10 +19705,10 @@ index 0000000000..9a75809ca8
 +}
 diff --git a/hw/display/rv350_pixel.h b/hw/display/rv350_pixel.h
 new file mode 100644
-index 0000000000..59a00b17af
+index 0000000000..5f7e4ee87d
 --- /dev/null
 +++ b/hw/display/rv350_pixel.h
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,42 @@
 +/*
 + * ATI RV350 fragment and per-pixel processing foundation.
 + *
@@ -19640,6 +19745,8 @@ index 0000000000..59a00b17af
 +bool rv350_pixel_write(struct RV350State *s, int x, int y, const float rgba[4],
 +                       float z, bool front);
 +bool rv350_pixel_rt_supported(struct RV350State *s);
++bool rv350_depth_materialize(struct RV350State *s, int x0, int y0,
++                              int x1, int y1);
 +bool rv350_pixel_rt_info(struct RV350State *s, uint32_t *base, uint32_t *pitch,
 +                         uint32_t *format, unsigned *bpp);
 +
@@ -22024,10 +22131,10 @@ index 0000000000..b09ca978f4
 +#endif /* HW_DISPLAY_RV350_REGS_H */
 diff --git a/hw/display/rv350_tex.c b/hw/display/rv350_tex.c
 new file mode 100644
-index 0000000000..0d5ed337a5
+index 0000000000..36ebde321e
 --- /dev/null
 +++ b/hw/display/rv350_tex.c
-@@ -0,0 +1,716 @@
+@@ -0,0 +1,710 @@
 +/*
 + * ATI RV350 texture address translation, format decode and sampling.
 + *
@@ -22120,9 +22227,7 @@ index 0000000000..0d5ed337a5
 +                    RV350_3D_TX_SIZE_HEIGHT_MASK) + 1u;
 +    desc->macro = !!(offset & RV350_3D_TX_OFFSET_MACRO_TILE);
 +    desc->micro = (offset >> 3) & 3u;
-+    /* S3TC images are stored as rows of blocks, without color tiling. */
-+    if ((desc->compressed && (desc->macro || desc->micro)) ||
-+        (desc->cube && desc->width != desc->height)) {
++    if (desc->cube && desc->width != desc->height) {
 +        return false;
 +    }
 +    if (desc->micro == 3 || (desc->micro == 2 && desc->bpp != 2)) {
@@ -22282,29 +22387,26 @@ index 0000000000..0d5ed337a5
 +        bool explicit_pitch = !i && (r->tx_size[unit] &
 +                                     RV350_3D_TX_SIZE_PITCH_EN);
 +        unsigned pitch = (r->tx_pitch[unit] & 0x1fffu) + 1u;
++        unsigned storage_height = desc->levels || desc->cube ?
++                                  rv350_tex_pot(height) : height;
++        unsigned tile_w, tile_h;
 +        uint32_t bytes;
 +
++        /* Compressed surfaces tile whole 4x4 blocks, not decoded texels. */
++        if (desc->compressed) {
++            width = DIV_ROUND_UP(width, 4);
++            height = DIV_ROUND_UP(height, 4);
++            storage_height = DIV_ROUND_UP(storage_height, 4);
++            pitch = DIV_ROUND_UP(pitch, 4);
++        }
 +        /* Small mip levels retain microtiling but cannot form a macrotile. */
 +        level->macro = desc->macro && width * desc->bpp >= macro_w &&
 +                       height >= macro_h;
-+        if (desc->compressed) {
-+            level->stride = rv350_tex_align(DIV_ROUND_UP(width, 4) *
-+                                            desc->bpp, 32);
-+            if (explicit_pitch) {
-+                level->stride = DIV_ROUND_UP(pitch, 4) * desc->bpp;
-+            }
-+            bytes = level->stride * DIV_ROUND_UP(
-+                desc->levels ? rv350_tex_pot(height) : height, 4);
-+        } else {
-+            unsigned tile_w = rv350_tile_width(level->macro, desc->micro);
-+            unsigned tile_h = rv350_tile_height(level->macro, desc->micro);
-+
-+            level->stride = explicit_pitch ? pitch * desc->bpp :
-+                rv350_tex_align(width * desc->bpp, tile_w == 1 ? 32 : tile_w);
-+            bytes = level->stride * ROUND_UP(
-+                desc->levels || desc->cube ? rv350_tex_pot(height) : height,
-+                tile_h);
-+        }
++        tile_w = rv350_tile_width(level->macro, desc->micro);
++        tile_h = rv350_tile_height(level->macro, desc->micro);
++        level->stride = explicit_pitch ? pitch * desc->bpp :
++            rv350_tex_align(width * desc->bpp, tile_w == 1 ? 32 : tile_w);
++        bytes = level->stride * ROUND_UP(storage_height, tile_h);
 +        level->base = base;
 +        level->face_bytes = bytes;
 +        level->vram_bytes = rv350_mc_to_vram(s, base, bytes,
@@ -22411,10 +22513,9 @@ index 0000000000..0d5ed337a5
 +        return true;
 +    }
 +
-+    offset = desc->compressed ?
-+             (uint64_t)(sy / 4) * level->stride + (sx / 4) * desc->bpp :
-+             rv350_tiled_offset(level->stride, desc->bpp, level->macro,
-+                                desc->micro, sx, sy);
++    offset = rv350_tiled_offset(level->stride, desc->bpp, level->macro,
++                                desc->micro, desc->compressed ? sx / 4 : sx,
++                                desc->compressed ? sy / 4 : sy);
 +    if (offset + desc->bpp <= level->vram_bytes) {
 +        p = s->vga.vram_ptr + level->vram_offset + offset;
 +    } else if (rv350_gpu_read(s, level->base + offset, raw, desc->bpp) != 0) {
@@ -23559,7 +23660,7 @@ index 0000000000..710ba4dbb2
 +#endif /* HW_DISPLAY_RV350_VERTEX_H */
 diff --git a/hw/display/rv350_vk.c b/hw/display/rv350_vk.c
 new file mode 100644
-index 0000000000..38556471b7
+index 0000000000..7488b8eaa3
 --- /dev/null
 +++ b/hw/display/rv350_vk.c
 @@ -0,0 +1,876 @@
@@ -23889,20 +23990,16 @@ index 0000000000..38556471b7
 +            unsigned width = MAX(1u, tex->width >> mip);
 +            unsigned height = MAX(1u, tex->height >> mip);
 +            unsigned align = rv350_tile_width(level->macro, tex->micro);
++            unsigned lines = rv350_tile_height(level->macro, tex->micro);
 +            uint64_t row_bytes, extent;
 +
 +            if (tex->compressed) {
-+                row_bytes = DIV_ROUND_UP(width, 4) * tex->bpp;
-+                extent = (uint64_t)((height - 1) / 4) * level->stride +
-+                         row_bytes;
-+                align = tex->bpp;
-+            } else {
-+                unsigned lines = rv350_tile_height(level->macro, tex->micro);
-+
-+                row_bytes = ROUND_UP(width * tex->bpp, align);
-+                extent = (uint64_t)ROUND_DOWN(height - 1, lines) *
-+                         level->stride + row_bytes * lines;
++                width = DIV_ROUND_UP(width, 4);
++                height = DIV_ROUND_UP(height, 4);
 +            }
++            row_bytes = ROUND_UP(width * tex->bpp, align);
++            extent = (uint64_t)ROUND_DOWN(height - 1, lines) *
++                     level->stride + row_bytes * lines;
 +            if (level->stride < row_bytes || level->stride % align ||
 +                extent > level->vram_bytes) {
 +                return rv350_vk_reject(s, RV350_VK_TEXTURE);
@@ -24348,6 +24445,10 @@ index 0000000000..38556471b7
 +        }
 +    }
 +    bytes = color.bytes * color.rows;
++    if (have_depth && !rv350_depth_materialize(s, box.x0, box.y0,
++                                               box.x1, box.y1)) {
++        return rv350_vk_reject(s, RV350_VK_DEPTH_TARGET);
++    }
 +    total_bytes = bytes + (have_depth ? depth.bytes * depth.rows : 0);
 +    vertices = vk->count * 3 * sizeof(RV350VKVertex);
 +    params = (VGAVKParams) {
@@ -25363,7 +25464,7 @@ index 0000000000..c6c70336c1
 +#endif
 diff --git a/hw/display/voodoo3.c b/hw/display/voodoo3.c
 new file mode 100644
-index 0000000000..4c1d0af96d
+index 0000000000..436f2ecc1d
 --- /dev/null
 +++ b/hw/display/voodoo3.c
 @@ -0,0 +1,9303 @@
@@ -34672,7 +34773,7 @@ index 0000000000..4c1d0af96d
 +type_init(voodoo3_register_types)
 diff --git a/hw/display/voodoo3_display.c b/hw/display/voodoo3_display.c
 new file mode 100644
-index 0000000000..646c596e72
+index 0000000000..463a8a97c5
 --- /dev/null
 +++ b/hw/display/voodoo3_display.c
 @@ -0,0 +1,1415 @@
@@ -36093,7 +36194,7 @@ index 0000000000..646c596e72
 +}
 diff --git a/hw/display/voodoo3_display.h b/hw/display/voodoo3_display.h
 new file mode 100644
-index 0000000000..ebea90a674
+index 0000000000..b755cb6259
 --- /dev/null
 +++ b/hw/display/voodoo3_display.h
 @@ -0,0 +1,54 @@
@@ -36153,7 +36254,7 @@ index 0000000000..ebea90a674
 +#endif /* HW_DISPLAY_VOODOO3_DISPLAY_H */
 diff --git a/hw/display/voodoo3_dither_tables.c b/hw/display/voodoo3_dither_tables.c
 new file mode 100644
-index 0000000000..7c001a587b
+index 0000000000..0a554639b8
 --- /dev/null
 +++ b/hw/display/voodoo3_dither_tables.c
 @@ -0,0 +1,10295 @@
@@ -46454,7 +46555,7 @@ index 0000000000..7c001a587b
 +
 diff --git a/hw/display/voodoo3_dither_tables.h b/hw/display/voodoo3_dither_tables.h
 new file mode 100644
-index 0000000000..b2c3c53467
+index 0000000000..190af2a876
 --- /dev/null
 +++ b/hw/display/voodoo3_dither_tables.h
 @@ -0,0 +1,48 @@
@@ -46508,7 +46609,7 @@ index 0000000000..b2c3c53467
 +#endif /* HW_DISPLAY_VOODOO3_DITHER_TABLES_H */
 diff --git a/hw/display/voodoo3_gaps.h b/hw/display/voodoo3_gaps.h
 new file mode 100644
-index 0000000000..9ac47e3b69
+index 0000000000..35bbdc2eef
 --- /dev/null
 +++ b/hw/display/voodoo3_gaps.h
 @@ -0,0 +1,91 @@
@@ -46605,7 +46706,7 @@ index 0000000000..9ac47e3b69
 +#endif /* HW_DISPLAY_VOODOO3_GAPS_H */
 diff --git a/hw/display/voodoo3_int.h b/hw/display/voodoo3_int.h
 new file mode 100644
-index 0000000000..789777be72
+index 0000000000..e14d9663c0
 --- /dev/null
 +++ b/hw/display/voodoo3_int.h
 @@ -0,0 +1,918 @@
@@ -47529,7 +47630,7 @@ index 0000000000..789777be72
 +#endif /* HW_DISPLAY_VOODOO3_INT_H */
 diff --git a/hw/display/voodoo3_render.c b/hw/display/voodoo3_render.c
 new file mode 100644
-index 0000000000..1710685e10
+index 0000000000..0c36337450
 --- /dev/null
 +++ b/hw/display/voodoo3_render.c
 @@ -0,0 +1,1878 @@
@@ -49413,7 +49514,7 @@ index 0000000000..1710685e10
 +}
 diff --git a/hw/display/voodoo3_render.h b/hw/display/voodoo3_render.h
 new file mode 100644
-index 0000000000..a27d911098
+index 0000000000..ebb554994c
 --- /dev/null
 +++ b/hw/display/voodoo3_render.h
 @@ -0,0 +1,36 @@
@@ -49455,7 +49556,7 @@ index 0000000000..a27d911098
 +#endif /* HW_DISPLAY_VOODOO3_RENDER_H */
 diff --git a/hw/display/voodoo3_setup.c b/hw/display/voodoo3_setup.c
 new file mode 100644
-index 0000000000..4807ba38d4
+index 0000000000..bb555171e3
 --- /dev/null
 +++ b/hw/display/voodoo3_setup.c
 @@ -0,0 +1,213 @@
@@ -49674,7 +49775,7 @@ index 0000000000..4807ba38d4
 +}
 diff --git a/hw/display/voodoo3_texture.c b/hw/display/voodoo3_texture.c
 new file mode 100644
-index 0000000000..a89c35028b
+index 0000000000..6ee80c90d1
 --- /dev/null
 +++ b/hw/display/voodoo3_texture.c
 @@ -0,0 +1,765 @@
@@ -50445,7 +50546,7 @@ index 0000000000..a89c35028b
 +}
 diff --git a/hw/display/voodoo3_texture.h b/hw/display/voodoo3_texture.h
 new file mode 100644
-index 0000000000..1e7a1863c0
+index 0000000000..b91d7405ae
 --- /dev/null
 +++ b/hw/display/voodoo3_texture.h
 @@ -0,0 +1,132 @@
@@ -58931,7 +59032,7 @@ index 0000000000..d89c8af560
 +#endif /* HW_ACPI_BATTERY_H */
 diff --git a/include/hw/display/voodoo3.h b/include/hw/display/voodoo3.h
 new file mode 100644
-index 0000000000..982a44dff5
+index 0000000000..ac59b0b1c3
 --- /dev/null
 +++ b/include/hw/display/voodoo3.h
 @@ -0,0 +1,29 @@
@@ -62610,7 +62711,7 @@ index 0000000000..804c5aec76
 +}
 diff --git a/tests/qtest/rv350-probe-reference.h b/tests/qtest/rv350-probe-reference.h
 new file mode 100644
-index 0000000000..02c26b3775
+index 0000000000..f329f05727
 --- /dev/null
 +++ b/tests/qtest/rv350-probe-reference.h
 @@ -0,0 +1,1826 @@
@@ -64442,10 +64543,10 @@ index 0000000000..02c26b3775
 +};
 diff --git a/tests/qtest/rv350-test.c b/tests/qtest/rv350-test.c
 new file mode 100644
-index 0000000000..79da8ef11f
+index 0000000000..994bb184d7
 --- /dev/null
 +++ b/tests/qtest/rv350-test.c
-@@ -0,0 +1,8009 @@
+@@ -0,0 +1,8228 @@
 +/*
 + * QTest coverage for the RV350 (Radeon 9600 Pro) PCI device, phase 1.
 + *
@@ -70041,9 +70142,10 @@ index 0000000000..79da8ef11f
 +}
 +
 +/* Exercise texture coordinates through the guest-visible CP/RS/US path. */
-+static void rv350_test_texture_quad(QTestState *qts, uint32_t format,
-+                                    uint32_t size, uint32_t filter,
-+                                    const float coord[4][4], unsigned edge)
++static void rv350_test_texture_quad_offset(QTestState *qts, uint32_t format,
++                                          uint32_t size, uint32_t filter,
++                                          const float coord[4][4],
++                                          unsigned edge, uint32_t offset_flags)
 +{
 +    const uint32_t rt = 0x1400000, pos = 0x1500000, tex = 0x1501000;
 +    uint32_t ring[256], positions[12], coords[16];
@@ -70079,11 +70181,18 @@ index 0000000000..79da8ef11f
 +    rv350_cp_append0(ring, &n, RV350_REG_TX_SIZE_0, size);
 +    rv350_cp_append0(ring, &n, RV350_REG_TX_FORMAT_0, format);
 +    rv350_cp_append0(ring, &n, RV350_REG_TX_OFFSET_0,
-+                     RV350_TEST_VRAM_BASE + 0x1502000);
++                     (RV350_TEST_VRAM_BASE + 0x1502000) | offset_flags);
 +    rv350_cp_append3(ring, &n, 0x2f, load, ARRAY_SIZE(load));
 +    rv350_test_load_fs(ring, &n, &mov, 1, &inst, 1);
 +    rv350_cp_append3(ring, &n, 0x34, &draw, 1);
 +    rv350_test_run_ring(qts, ring, n, 0x1910000, 8);
++}
++
++static void rv350_test_texture_quad(QTestState *qts, uint32_t format,
++                                    uint32_t size, uint32_t filter,
++                                    const float coord[4][4], unsigned edge)
++{
++    rv350_test_texture_quad_offset(qts, format, size, filter, coord, edge, 0);
 +}
 +
 +static uint32_t rv350_test_sample(QTestState *qts, uint32_t format,
@@ -70350,6 +70459,102 @@ index 0000000000..79da8ef11f
 +static void test_3d_texture_dxt1(void)
 +{
 +    rv350_test_dxt(15);
++}
++
++static void test_3d_texture_dxt_tiling_flags(void)
++{
++    QTestState *qts = rv350_test_start();
++    const uint32_t identity = (1u << 15) | (2u << 18) | (3u << 9);
++    const uint16_t colors[] = { 0xf800, 0x07e0, 0x001f, 0xffff };
++    const uint32_t expected[] = {
++        0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff,
++    };
++    const unsigned samples[] = { 0, 1, 3, 4, 7, 8, 16, 31 };
++    const uint32_t pixel = RV350_TEST_VRAM_BASE +
++                           0x1400000 + (20 * 64 + 20) * 4;
++    uint8_t image[32768];
++    float coord[4][4] = { 0 };
++
++    for (unsigned format = 15; format <= 17; format++) {
++        unsigned block_bytes = format == 15 ? 8 : 16;
++        unsigned base = 0;
++
++        for (unsigned flags = 0; flags <= 12; flags += 4) {
++            memset(image, 0, sizeof(image));
++            for (unsigned y = 0; y < 32; y++) {
++                for (unsigned x = 0; x < 32; x++) {
++                    unsigned color = (x ^ (x >> 2) ^ y ^ (y >> 3)) & 3;
++                    unsigned offset = rv350_test_tile(x * block_bytes, y,
++                        32 * block_bytes, flags & 4, flags >> 3);
++                    uint8_t *raw = image + offset;
++
++                    stw_le_p(raw + (format == 15 ? 0 : 8), colors[color]);
++                    if (format == 16) {
++                        stq_le_p(raw, UINT64_MAX);
++                    } else if (format == 17) {
++                        raw[0] = 255;
++                    }
++                }
++            }
++            rv350_memwrite(qts, RV350_TEST_VRAM_BASE + 0x1502000,
++                           image, sizeof(image));
++            for (unsigned sy = 0; sy < ARRAY_SIZE(samples); sy++) {
++                for (unsigned sx = 0; sx < ARRAY_SIZE(samples); sx++) {
++                    unsigned x = samples[sx], y = samples[sy];
++                    unsigned color = (x ^ (x >> 2) ^ y ^ (y >> 3)) & 3;
++
++                    for (unsigned v = 0; v < 4; v++) {
++                        coord[v][0] = (x * 4 + .5f) / 128;
++                        coord[v][1] = (y * 4 + .5f) / 128;
++                    }
++                    qtest_writel(qts, pixel, 0xdeadbeef);
++                    rv350_test_texture_quad_offset(qts, format | identity,
++                        127 | (127u << 11), 0x0a12, coord, 64, flags);
++                    g_assert_cmphex(qtest_readl(qts, pixel), ==,
++                                    expected[color]);
++                }
++            }
++        }
++
++        /* Mips cross the macrotile cutoff, retaining two-row microtiles. */
++        memset(image, 0, sizeof(image));
++
++        for (unsigned mip = 0; mip < 8; mip++) {
++            unsigned blocks = MAX(1u, (128u >> mip) / 4);
++            bool macro = blocks * block_bytes >= 128 && blocks >= 16;
++            unsigned pitch = ROUND_UP(blocks * block_bytes, macro ? 128 : 16);
++            unsigned rows = ROUND_UP(blocks, macro ? 16 : 2);
++
++            for (unsigned y = 0; y < blocks; y++) {
++                for (unsigned x = 0; x < blocks; x++) {
++                    uint8_t *raw = image + base + rv350_test_tile(
++                        x * block_bytes, y, pitch, macro, 1);
++
++                    stw_le_p(raw + (format == 15 ? 0 : 8), colors[mip % 4]);
++                    if (format == 16) {
++                        stq_le_p(raw, UINT64_MAX);
++                    } else if (format == 17) {
++                        raw[0] = 255;
++                    }
++                }
++            }
++            base += pitch * rows;
++        }
++        rv350_memwrite(qts, RV350_TEST_VRAM_BASE + 0x1502000,
++                       image, sizeof(image));
++        for (unsigned mip = 0; mip < 8; mip++) {
++            for (unsigned v = 0; v < 4; v++) {
++                coord[v][0] = coord[v][1] = .6f;
++                coord[v][3] = mip;
++            }
++            qtest_writel(qts, pixel, 0xdeadbeef);
++            rv350_test_texture_quad_offset(qts, format | identity,
++                127 | (127u << 11) | (7u << 26), 0x2a12, coord, 64, 12);
++            g_assert_cmphex(qtest_readl(qts, pixel), ==, expected[mip % 4]);
++        }
++    }
++    rv350_test_gpu_draws(qts, 792);
++    qtest_quit(qts);
 +}
 +
 +static void test_3d_texture_dxt3(void)
@@ -70819,6 +71024,43 @@ index 0000000000..79da8ef11f
 +        qtest_memread(qts, RV350_TEST_VRAM_BASE + rt_off, out, sizeof(out));
 +        g_assert_cmphex(out[16 * 64 + 48], ==, 0xffff0000);
 +        g_assert_cmphex(out[48 * 64 + 16], ==, 0xffff0000);
++    }
++
++    /*
++     * Large legal batches must reach their last triangle.  Earlier triangles
++     * are degenerate so this also checks that the draw is not truncated.
++     */
++    for (unsigned wide = 0; wide < 2; wide++) {
++        static const unsigned counts[] = { 8193, 18828, 65535 };
++
++        for (unsigned c = 0; c < ARRAY_SIZE(counts); c++) {
++            unsigned count = counts[c];
++            unsigned bytes = wide ? 4 : 2;
++            g_autofree uint8_t *large = g_malloc0(ROUND_UP(count * bytes, 4));
++
++            for (unsigned i = 0; i < 3; i++) {
++                if (wide) {
++                    stl_le_p(large + (count - 3 + i) * bytes, i);
++                } else {
++                    stw_le_p(large + (count - 3 + i) * bytes, i);
++                }
++            }
++            rv350_memwrite(qts, RV350_TEST_VRAM_BASE + idx_off, large,
++                           ROUND_UP(count * bytes, 4));
++            rv350_memwrite(qts, RV350_TEST_VRAM_BASE + rt_off, sentinel,
++                           sizeof(sentinel));
++            n = 0;
++            draw = (count << 16) | (wide << 11) | (1u << 4) | 4u;
++            rv350_cp_append3(ring, &n, 0x36, &draw, 1);
++            ib[0] = 0;
++            ib[1] = idx_base;
++            ib[2] = DIV_ROUND_UP(count * bytes, 4);
++            rv350_cp_append3(ring, &n, 0x33, ib, 3);
++            rv350_test_run_ring(qts, ring, n, ring_off + 0x3000, 8);
++            qtest_memread(qts, RV350_TEST_VRAM_BASE + rt_off, out, sizeof(out));
++            g_assert_cmphex(out[16 * 64 + 48], ==, 0xffff0000);
++            g_assert_cmphex(out[48 * 64 + 16], ==, 0xdeadbeef);
++        }
 +    }
 +
 +    qtest_quit(qts);
@@ -71429,6 +71671,81 @@ index 0000000000..79da8ef11f
 +        }
 +    }
 +    rv350_test_gpu_draws(qts, 20);
++    qtest_quit(qts);
++}
++
++static void test_3d_zmask_clear(void)
++{
++    QTestState *qts = rv350_test_start();
++    const uint32_t rt = 0x1400000, depth = 0x1600000;
++    uint32_t ring[256], out[64 * 64], payload[13];
++    uint8_t initial[128 * 96 * 4], actual[sizeof(initial)];
++    uint32_t clear_packet[] = { 0, 0x5b0, 0 };
++
++    for (unsigned large = 0; large < 2; large++) {
++        for (unsigned mode = 0; mode < 6; mode++) {
++            bool macro = mode == 1 || mode == 3 || mode == 5;
++            unsigned micro = mode >= 4 ? 2 : mode >= 2 ? 1 : 0;
++            int n = 0;
++
++            memset(initial, 0, sizeof(initial));
++            rv350_memwrite(qts, RV350_TEST_VRAM_BASE + depth,
++                           initial, sizeof(initial));
++            memset(out, 0xde, sizeof(out));
++            rv350_memwrite(qts, RV350_TEST_VRAM_BASE + rt, out, sizeof(out));
++            rv350_cp_add_3d_state(ring, &n, RV350_TEST_VRAM_BASE + rt, 256);
++            rv350_cp_append0(ring, &n, RV350_REG_VAP_VTE_CNTL, 0x300);
++            rv350_cp_append0(ring, &n, RV350_REG_ZB_DEPTHOFFSET,
++                             RV350_TEST_VRAM_BASE + depth);
++            rv350_cp_append0(ring, &n, RV350_REG_ZB_DEPTHPITCH,
++                             128 | (macro << 16) | (micro << 17));
++            rv350_cp_append0(ring, &n, RV350_REG_ZB_FORMAT, 2);
++            rv350_cp_append0(ring, &n, RV350_REG_ZB_CNTL, 6);
++            rv350_cp_append0(ring, &n, RV350_REG_ZB_ZSTENCILCNTL, 1);
++            rv350_cp_append0(ring, &n, 0x4f1c, 0x1c);
++            rv350_cp_append0(ring, &n, 0x4f28, 0xffffff5a);
++            rv350_cp_append0(ring, &n, 0x4f30, 0);
++            rv350_cp_append0(ring, &n, 0x4f34, 128);
++            rv350_cp_append0(ring, &n, 0x4028, large);
++            rv350_cp_append3(ring, &n, 0x32, clear_packet, 3);
++            rv350_test_run_ring(qts, ring, n, 0x1880000, 8);
++            qtest_memread(qts, RV350_TEST_VRAM_BASE + depth,
++                          actual, sizeof(actual));
++            /* Clearing mask RAM must not eagerly write an image-sized range. */
++            g_assert_cmpmem(actual, sizeof(actual), initial, sizeof(initial));
++
++            payload[0] = (3u << 16) | (3u << 4) | 4u;
++            payload[1] = payload[2] = rv350_float_bits(1);
++            payload[5] = payload[10] = rv350_float_bits(63);
++            payload[6] = payload[9] = rv350_float_bits(1);
++            for (unsigned pass = 0; pass < 3; pass++) {
++                unsigned off = rv350_test_tile(20 * 4, 20, 128 * 4,
++                                               macro, micro);
++
++                n = 0;
++                if (pass == 2) {
++                    rv350_cp_append3(ring, &n, 0x32, clear_packet, 3);
++                }
++                for (unsigned v = 0; v < 3; v++) {
++                    payload[v * 4 + 3] = rv350_float_bits(pass ? .75f : .25f);
++                    payload[v * 4 + 4] = pass ? 0xff00ff00 : 0xffff0000;
++                }
++                rv350_cp_append3(ring, &n, 0x35, payload, ARRAY_SIZE(payload));
++                rv350_test_run_ring(qts, ring, n, 0x1880000, 8);
++                qtest_memread(qts, RV350_TEST_VRAM_BASE + rt, out, sizeof(out));
++                qtest_memread(qts, RV350_TEST_VRAM_BASE + depth,
++                              actual, sizeof(actual));
++                g_assert_cmphex(out[20 * 64 + 20], ==,
++                                pass == 2 ? 0xff00ff00 : 0xffff0000);
++                g_assert_cmphex((uint32_t)ldl_le_p(actual + off), ==,
++                                pass == 2 ? 0xc000005au : 0x4000005au);
++                /* Keep memory outside accessed depth blocks intact. */
++                g_assert_cmpmem(actual + 128 * 64 * 4, 128 * 32 * 4,
++                                initial + 128 * 64 * 4, 128 * 32 * 4);
++            }
++        }
++    }
++    rv350_test_gpu_draws(qts, 36);
 +    qtest_quit(qts);
 +}
 +
@@ -72366,6 +72683,8 @@ index 0000000000..79da8ef11f
 +                            test_3d_texture_physical);
 +    }
 +    qtest_add_func("/rv350/3d/texture-dxt1", test_3d_texture_dxt1);
++    qtest_add_func("/rv350/3d/texture-dxt-tiling-flags",
++                   test_3d_texture_dxt_tiling_flags);
 +    qtest_add_func("/rv350/3d/texture-dxt3", test_3d_texture_dxt3);
 +    qtest_add_func("/rv350/3d/texture-dxt5", test_3d_texture_dxt5);
 +    qtest_add_func("/rv350/3d/texture-dxt-feedback", test_3d_texture_dxt_feedback);
@@ -72375,6 +72694,7 @@ index 0000000000..79da8ef11f
 +    qtest_add_func("/rv350/3d/texture-minmag", test_3d_texture_minmag);
 +    qtest_add_func("/rv350/3d/texture-cube-dxt", test_3d_texture_cube_dxt);
 +    qtest_add_func("/rv350/3d/depth-tiled", test_3d_depth_tiled);
++    qtest_add_func("/rv350/3d/zmask-clear", test_3d_zmask_clear);
 +    qtest_add_func("/rv350/3d/indexed-draw", test_3d_indexed_draw);
 +    qtest_add_func("/rv350/3d/texture-rgba8", test_3d_texture_rgba8);
 +    qtest_add_func("/rv350/3d/texture-tiled", test_3d_texture_tiled);
@@ -72983,7 +73303,7 @@ index 0000000000..ccebb79138
 +    main()
 diff --git a/tools/rv350-probe/analyze_return.py b/tools/rv350-probe/analyze_return.py
 new file mode 100644
-index 0000000000..937fa02990
+index 0000000000..dbd13aa3a0
 --- /dev/null
 +++ b/tools/rv350-probe/analyze_return.py
 @@ -0,0 +1,101 @@
@@ -73090,7 +73410,7 @@ index 0000000000..937fa02990
 +    print(text)
 diff --git a/tools/rv350-probe/build.ps1 b/tools/rv350-probe/build.ps1
 new file mode 100644
-index 0000000000..e98dd2354c
+index 0000000000..d22a520595
 --- /dev/null
 +++ b/tools/rv350-probe/build.ps1
 @@ -0,0 +1,23 @@
@@ -73255,7 +73575,7 @@ index 0000000000..d556d2c581
 +    main()
 diff --git a/tools/rv350-probe/prepare.py b/tools/rv350-probe/prepare.py
 new file mode 100644
-index 0000000000..ec349717fb
+index 0000000000..701b90df6f
 --- /dev/null
 +++ b/tools/rv350-probe/prepare.py
 @@ -0,0 +1,60 @@
@@ -73321,7 +73641,7 @@ index 0000000000..ec349717fb
 +print('Prepared SDK headers and original Shader Model 2.0 bytecode.')
 diff --git a/tools/rv350-probe/probe.c b/tools/rv350-probe/probe.c
 new file mode 100644
-index 0000000000..b373b37227
+index 0000000000..bdfffa5a9e
 --- /dev/null
 +++ b/tools/rv350-probe/probe.c
 @@ -0,0 +1,760 @@
@@ -74087,7 +74407,7 @@ index 0000000000..b373b37227
 +}
 diff --git a/tools/rv350-probe/ps.hlsl b/tools/rv350-probe/ps.hlsl
 new file mode 100644
-index 0000000000..0e50145024
+index 0000000000..da3d7b8700
 --- /dev/null
 +++ b/tools/rv350-probe/ps.hlsl
 @@ -0,0 +1,3 @@
@@ -74096,7 +74416,7 @@ index 0000000000..0e50145024
 +}
 diff --git a/tools/rv350-probe/shaders.h b/tools/rv350-probe/shaders.h
 new file mode 100644
-index 0000000000..3e55611e98
+index 0000000000..83066b339b
 --- /dev/null
 +++ b/tools/rv350-probe/shaders.h
 @@ -0,0 +1,20 @@
@@ -74122,7 +74442,7 @@ index 0000000000..3e55611e98
 +};
 diff --git a/tools/rv350-probe/vs.hlsl b/tools/rv350-probe/vs.hlsl
 new file mode 100644
-index 0000000000..bf8002b3bd
+index 0000000000..fd680641c0
 --- /dev/null
 +++ b/tools/rv350-probe/vs.hlsl
 @@ -0,0 +1,3 @@
