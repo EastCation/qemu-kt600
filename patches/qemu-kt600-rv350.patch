@@ -11091,11 +11091,12 @@ index 0000000000..68c0146f12
 +#endif
 diff --git a/hw/display/rv350-program.glsl b/hw/display/rv350-program.glsl
 new file mode 100644
-index 0000000000..34d6c95931
+index 0000000000..1bd11f81d6
 --- /dev/null
 +++ b/hw/display/rv350-program.glsl
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,223 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
++// Copyright (c) 2027 MoeRain Software Developments
 +// RV350 RS/US interpreter. Word offsets are shared with rv350_vk.c.
 +const uint NODES = 32u, RS_IP = 36u, RS_INST = 44u, SAMPLER = 52u;
 +const uint TEX_INST = 68u, ALU = 100u, CONSTANT = 356u, TEXTURE = 484u;
@@ -11319,11 +11320,12 @@ index 0000000000..34d6c95931
 +}
 diff --git a/hw/display/rv350.frag b/hw/display/rv350.frag
 new file mode 100644
-index 0000000000..a5b72bbae7
+index 0000000000..189250f399
 --- /dev/null
 +++ b/hw/display/rv350.frag
-@@ -0,0 +1,678 @@
+@@ -0,0 +1,679 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
++// Copyright (c) 2027 MoeRain Software Developments
 +#version 450
 +#extension GL_GOOGLE_include_directive : require
 +#ifdef RV350_FLOAT64
@@ -12003,16 +12005,18 @@ index 0000000000..a5b72bbae7
 +}
 diff --git a/hw/display/rv350.h b/hw/display/rv350.h
 new file mode 100644
-index 0000000000..8dd0ada27d
+index 0000000000..080a34bd36
 --- /dev/null
 +++ b/hw/display/rv350.h
-@@ -0,0 +1,431 @@
+@@ -0,0 +1,433 @@
 +/*
 + * QEMU emulation of the ATI RV350 (Radeon 9600 Pro)
 + *
 + * This is a local research device model.  It is intentionally split from the
 + * existing ati-vga device, which models Rage 128 / RV100 and implements only a
 + * small subset of those older register maps.
++ *
++ * Copyright (c) 2027 MoeRain Software Developments
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -12440,11 +12444,12 @@ index 0000000000..8dd0ada27d
 +#endif /* HW_DISPLAY_RV350_H */
 diff --git a/hw/display/rv350.vert b/hw/display/rv350.vert
 new file mode 100644
-index 0000000000..8b6c45852d
+index 0000000000..80a93df146
 --- /dev/null
 +++ b/hw/display/rv350.vert
-@@ -0,0 +1,10 @@
+@@ -0,0 +1,11 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later
++// Copyright (c) 2027 MoeRain Software Developments
 +#version 450
 +
 +// Cover the scissored bounds. RV350 edge equations in the fragment shader
@@ -12456,16 +12461,18 @@ index 0000000000..8b6c45852d
 +}
 diff --git a/hw/display/rv350_2d.c b/hw/display/rv350_2d.c
 new file mode 100644
-index 0000000000..8c29ceb1b3
+index 0000000000..482c6234a0
 --- /dev/null
 +++ b/hw/display/rv350_2d.c
-@@ -0,0 +1,1606 @@
+@@ -0,0 +1,1608 @@
 +/*
 + * ATI RV350 legacy GUI 2D block: solid fills, BitBLT and host uploads.
 + *
 + * Register offsets and field positions are taken from the public Linux
 + * DRM radeon_reg.h.  The 2D pitch/offset encoding is cross-checked against
 + * r100_reloc_pitch_offset() and the r100_blit() packet sequence.
++ *
++ * Copyright (c) 2027 MoeRain Software Developments
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -14068,10 +14075,10 @@ index 0000000000..8c29ceb1b3
 +}
 diff --git a/hw/display/rv350_2d.h b/hw/display/rv350_2d.h
 new file mode 100644
-index 0000000000..bf8634b533
+index 0000000000..bc29632a27
 --- /dev/null
 +++ b/hw/display/rv350_2d.h
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,96 @@
 +/*
 + * ATI RV350 2D engine register state
 + *
@@ -14082,6 +14089,8 @@ index 0000000000..bf8634b533
 + * Register offsets and bit positions come from the Linux DRM radeon_reg.h
 + * definitions.  Behaviour that is not backed by those definitions or by the
 + * r100 2D programming sequence is intentionally not modelled.
++ *
++ * Copyright (c) 2027 MoeRain Software Developments
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -14168,10 +14177,10 @@ index 0000000000..bf8634b533
 +#endif /* HW_DISPLAY_RV350_2D_H */
 diff --git a/hw/display/rv350_3d.c b/hw/display/rv350_3d.c
 new file mode 100644
-index 0000000000..b167c46107
+index 0000000000..d048038c8f
 --- /dev/null
 +++ b/hw/display/rv350_3d.c
-@@ -0,0 +1,1745 @@
+@@ -0,0 +1,1747 @@
 +/*
 + * ATI RV350 3D engine.
 + *
@@ -14180,6 +14189,8 @@ index 0000000000..b167c46107
 + * per-pixel operations live in rv350_vertex.c, rv350_tex.c and rv350_pixel.c.
 + * This file implements primitive assembly, triangle setup and the register
 + * side effects that connect those blocks.
++ *
++ * Copyright (c) 2027 MoeRain Software Developments
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -15919,10 +15930,10 @@ index 0000000000..b167c46107
 +}
 diff --git a/hw/display/rv350_3d.h b/hw/display/rv350_3d.h
 new file mode 100644
-index 0000000000..66f5bbbfd0
+index 0000000000..4bb3f9e851
 --- /dev/null
 +++ b/hw/display/rv350_3d.h
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,142 @@
 +/*
 + * ATI RV350 3D engine state.
 + *
@@ -15930,6 +15941,8 @@ index 0000000000..66f5bbbfd0
 + * pipeline.  It is intentionally split into vertex, texture, fragment and
 + * per-pixel modules so that hardware semantics do not depend on a future host
 + * renderer.
++ *
++ * Copyright (c) 2027 MoeRain Software Developments
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -16065,10 +16078,10 @@ index 0000000000..66f5bbbfd0
 +#endif /* HW_DISPLAY_RV350_3D_H */
 diff --git a/hw/display/rv350_3d_regs.h b/hw/display/rv350_3d_regs.h
 new file mode 100644
-index 0000000000..6b058db69c
+index 0000000000..d5e5b3564e
 --- /dev/null
 +++ b/hw/display/rv350_3d_regs.h
-@@ -0,0 +1,320 @@
+@@ -0,0 +1,322 @@
 +/*
 + * ATI RV350 3D register and packet definitions used by the software pipeline.
 + *
@@ -16076,6 +16089,8 @@ index 0000000000..6b058db69c
 + * drivers/gpu/drm/radeon/r300_reg.h and the register-name lists in
 + * drivers/gpu/drm/radeon/reg_srcs/{r420,rv515}.  Bit fields that are not
 + * confirmed by that header are marked in the Phase 4.1 evidence record.
++ *
++ * Copyright (c) 2027 MoeRain Software Developments
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -16391,10 +16406,10 @@ index 0000000000..6b058db69c
 +#endif /* HW_DISPLAY_RV350_3D_REGS_H */
 diff --git a/hw/display/rv350_cp.c b/hw/display/rv350_cp.c
 new file mode 100644
-index 0000000000..a910e1ddb6
+index 0000000000..ae356b7c9e
 --- /dev/null
 +++ b/hw/display/rv350_cp.c
-@@ -0,0 +1,383 @@
+@@ -0,0 +1,385 @@
 +/*
 + * ATI RV350 command processor and PM4 decoder
 + *
@@ -16402,6 +16417,8 @@ index 0000000000..a910e1ddb6
 + * from one level of indirect buffer.  PM4 packet formats follow the Radeon
 + * R100-R500 definitions shared by Linux DRM and Mesa; unsupported packet
 + * types are reported and never silently executed.
++ *
++ * Copyright (c) 2027 MoeRain Software Developments
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -16780,10 +16797,10 @@ index 0000000000..a910e1ddb6
 +}
 diff --git a/hw/display/rv350_cp.h b/hw/display/rv350_cp.h
 new file mode 100644
-index 0000000000..8b4639ba02
+index 0000000000..65aebb4335
 --- /dev/null
 +++ b/hw/display/rv350_cp.h
-@@ -0,0 +1,40 @@
+@@ -0,0 +1,42 @@
 +/*
 + * ATI RV350 command processor and PM4 decoder
 + *
@@ -16792,6 +16809,8 @@ index 0000000000..8b4639ba02
 + * Packet 0 register writes are forwarded to the normal MMIO dispatcher so
 + * the 2D and 3D blocks see exactly the same register semantics as direct
 + * guest MMIO writes.
++ *
++ * Copyright (c) 2027 MoeRain Software Developments
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -16826,10 +16845,10 @@ index 0000000000..8b4639ba02
 +#endif /* HW_DISPLAY_RV350_CP_H */
 diff --git a/hw/display/rv350_display.c b/hw/display/rv350_display.c
 new file mode 100644
-index 0000000000..a630bdb823
+index 0000000000..95411536ce
 --- /dev/null
 +++ b/hw/display/rv350_display.c
-@@ -0,0 +1,883 @@
+@@ -0,0 +1,885 @@
 +/*
 + * ATI RV350 display controller
 + *
@@ -16837,6 +16856,8 @@ index 0000000000..a630bdb823
 + * selected VRAM rectangle through QEMU's DisplaySurface path.  While no
 + * extended CRTC is enabled the console is delegated back to VGACommonState so
 + * VGA text mode and the legacy boot path keep working.
++ *
++ * Copyright (c) 2027 MoeRain Software Developments
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -17715,10 +17736,10 @@ index 0000000000..a630bdb823
 +}
 diff --git a/hw/display/rv350_memory.c b/hw/display/rv350_memory.c
 new file mode 100644
-index 0000000000..9089d025a1
+index 0000000000..5dea8a10de
 --- /dev/null
 +++ b/hw/display/rv350_memory.c
-@@ -0,0 +1,424 @@
+@@ -0,0 +1,426 @@
 +/*
 + * ATI RV350 GPU address space and R100 PCI GART
 + *
@@ -17728,6 +17749,8 @@ index 0000000000..9089d025a1
 + *
 + * All guest memory accesses go through QEMU's PCI DMA API and every address is
 + * range-checked.  No guest address is turned into a host pointer directly.
++ *
++ * Copyright (c) 2027 MoeRain Software Developments
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -18145,10 +18168,10 @@ index 0000000000..9089d025a1
 +}
 diff --git a/hw/display/rv350_pci.c b/hw/display/rv350_pci.c
 new file mode 100644
-index 0000000000..2d9c9ddb3b
+index 0000000000..6f3aa69fda
 --- /dev/null
 +++ b/hw/display/rv350_pci.c
-@@ -0,0 +1,331 @@
+@@ -0,0 +1,333 @@
 +/*
 + * ATI RV350 (Radeon 9600 Pro) PCI device
 + *
@@ -18156,6 +18179,8 @@ index 0000000000..2d9c9ddb3b
 + * register-backed MMIO core.  Display, 2D, CP and 3D are added by later
 + * phases.  This file is the only place that knows about QEMU's PCI device
 + * lifecycle for the RV350.
++ *
++ * Copyright (c) 2027 MoeRain Software Developments
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -18482,10 +18507,10 @@ index 0000000000..2d9c9ddb3b
 +type_init(rv350_register_types)
 diff --git a/hw/display/rv350_pixel.c b/hw/display/rv350_pixel.c
 new file mode 100644
-index 0000000000..83103a0d2a
+index 0000000000..1ef6a85cef
 --- /dev/null
 +++ b/hw/display/rv350_pixel.c
-@@ -0,0 +1,1217 @@
+@@ -0,0 +1,1219 @@
 +/*
 + * ATI RV350 fragment and per-pixel processing foundation.
 + *
@@ -18497,6 +18522,8 @@ index 0000000000..83103a0d2a
 + *
 + * Depth/stencil, alpha test, colour write mask, alpha blending and the common
 + * RB3D colour formats are implemented in the software reference path.
++ *
++ * Copyright (c) 2027 MoeRain Software Developments
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -19705,12 +19732,14 @@ index 0000000000..83103a0d2a
 +}
 diff --git a/hw/display/rv350_pixel.h b/hw/display/rv350_pixel.h
 new file mode 100644
-index 0000000000..5f7e4ee87d
+index 0000000000..ab24a1a075
 --- /dev/null
 +++ b/hw/display/rv350_pixel.h
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,44 @@
 +/*
 + * ATI RV350 fragment and per-pixel processing foundation.
++ *
++ * Copyright (c) 2027 MoeRain Software Developments
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -19753,16 +19782,18 @@ index 0000000000..5f7e4ee87d
 +#endif /* HW_DISPLAY_RV350_PIXEL_H */
 diff --git a/hw/display/rv350_regs.c b/hw/display/rv350_regs.c
 new file mode 100644
-index 0000000000..f3ad6ca154
+index 0000000000..5094379f7c
 --- /dev/null
 +++ b/hw/display/rv350_regs.c
-@@ -0,0 +1,1973 @@
+@@ -0,0 +1,1975 @@
 +/*
 + * ATI RV350 MMIO register core
 + *
 + * Only registers with a source-backed meaning are handled here.  Unknown
 + * accesses are not silently made up: they are reported through QEMU's unimp /
 + * guest-error logging paths and read as zero.
++ *
++ * Copyright (c) 2027 MoeRain Software Developments
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -21732,10 +21763,10 @@ index 0000000000..f3ad6ca154
 +};
 diff --git a/hw/display/rv350_regs.h b/hw/display/rv350_regs.h
 new file mode 100644
-index 0000000000..b09ca978f4
+index 0000000000..da10297e91
 --- /dev/null
 +++ b/hw/display/rv350_regs.h
-@@ -0,0 +1,393 @@
+@@ -0,0 +1,395 @@
 +/*
 + * ATI RV350 register map (implemented subset)
 + *
@@ -21758,6 +21789,8 @@ index 0000000000..b09ca978f4
 + * copy Rage 128/RV100 offsets from hw/display/ati_regs.h into this map: that
 + * device uses a different generation and, for example, places its PM4 block
 + * at 0x0700 with different semantics.
++ *
++ * Copyright (c) 2027 MoeRain Software Developments
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -22131,10 +22164,10 @@ index 0000000000..b09ca978f4
 +#endif /* HW_DISPLAY_RV350_REGS_H */
 diff --git a/hw/display/rv350_tex.c b/hw/display/rv350_tex.c
 new file mode 100644
-index 0000000000..36ebde321e
+index 0000000000..463acb81cc
 --- /dev/null
 +++ b/hw/display/rv350_tex.c
-@@ -0,0 +1,710 @@
+@@ -0,0 +1,712 @@
 +/*
 + * ATI RV350 texture address translation, format decode and sampling.
 + *
@@ -22143,6 +22176,8 @@ index 0000000000..36ebde321e
 + * r300 texture description. Mip alignment and the RV350 macrotile size
 + * threshold follow Mesa r300_setup_miptree(). Addressing is shared with
 + * the color and scanout engines.
++ *
++ * Copyright (c) 2027 MoeRain Software Developments
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -22847,12 +22882,14 @@ index 0000000000..36ebde321e
 +}
 diff --git a/hw/display/rv350_tex.h b/hw/display/rv350_tex.h
 new file mode 100644
-index 0000000000..49bb1c4f27
+index 0000000000..4fa819dd04
 --- /dev/null
 +++ b/hw/display/rv350_tex.h
-@@ -0,0 +1,50 @@
+@@ -0,0 +1,52 @@
 +/*
 + * ATI RV350 texture address, format and sampling foundation.
++ *
++ * Copyright (c) 2027 MoeRain Software Developments
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -22903,16 +22940,18 @@ index 0000000000..49bb1c4f27
 +#endif /* HW_DISPLAY_RV350_TEX_H */
 diff --git a/hw/display/rv350_vertex.c b/hw/display/rv350_vertex.c
 new file mode 100644
-index 0000000000..e45250db78
+index 0000000000..91085e1345
 --- /dev/null
 +++ b/hw/display/rv350_vertex.c
-@@ -0,0 +1,691 @@
+@@ -0,0 +1,693 @@
 +/*
 + * ATI RV350 vertex fetch, vertex program and viewport foundation.
 + *
 + * The fetch and program encodings follow Mesa's r300 vertex-program emitter
 + * and the R300_VAP_* definitions in Linux r300_reg.h.  Unsupported data types
 + * and opcodes are rejected rather than approximated.
++ *
++ * Copyright (c) 2027 MoeRain Software Developments
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -23600,12 +23639,14 @@ index 0000000000..e45250db78
 +}
 diff --git a/hw/display/rv350_vertex.h b/hw/display/rv350_vertex.h
 new file mode 100644
-index 0000000000..710ba4dbb2
+index 0000000000..a0ea117ba7
 --- /dev/null
 +++ b/hw/display/rv350_vertex.h
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,56 @@
 +/*
 + * ATI RV350 vertex fetch, vertex program and primitive assembly foundation.
++ *
++ * Copyright (c) 2027 MoeRain Software Developments
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
@@ -23660,13 +23701,16 @@ index 0000000000..710ba4dbb2
 +#endif /* HW_DISPLAY_RV350_VERTEX_H */
 diff --git a/hw/display/rv350_vk.c b/hw/display/rv350_vk.c
 new file mode 100644
-index 0000000000..7488b8eaa3
+index 0000000000..83eb45af0a
 --- /dev/null
 +++ b/hw/display/rv350_vk.c
-@@ -0,0 +1,876 @@
+@@ -0,0 +1,879 @@
 +/*
 + * Local RV350 Vulkan rasterizer. Vertex fetch, clipping, primitive assembly,
 + * face culling and scissor setup are shared with the software renderer.
++ *
++ * Copyright (c) 2027 MoeRain Software Developments
++ *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
 +#include "qemu/osdep.h"
@@ -24542,12 +24586,15 @@ index 0000000000..7488b8eaa3
 +}
 diff --git a/hw/display/rv350_vk.h b/hw/display/rv350_vk.h
 new file mode 100644
-index 0000000000..38350db3a8
+index 0000000000..1f1498d95b
 --- /dev/null
 +++ b/hw/display/rv350_vk.h
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,34 @@
 +/*
 + * RV350 screen-space renderer for the local Vulkan experiment.
++ *
++ * Copyright (c) 2027 MoeRain Software Developments
++ *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
 +#ifndef HW_DISPLAY_RV350_VK_H
@@ -24579,12 +24626,15 @@ index 0000000000..38350db3a8
 +#endif
 diff --git a/hw/display/rv350_vk_stub.c b/hw/display/rv350_vk_stub.c
 new file mode 100644
-index 0000000000..ed4e3a5826
+index 0000000000..258baaef13
 --- /dev/null
 +++ b/hw/display/rv350_vk_stub.c
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,77 @@
 +/*
 + * RV350 without the optional host Vulkan dependencies.
++ *
++ * Copyright (c) 2027 MoeRain Software Developments
++ *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
 +#include "qemu/osdep.h"
@@ -24731,14 +24781,17 @@ index ca69ae9815..46d36f574d 100644
      uint32_t hw_cursor_x;
 diff --git a/hw/display/vga_vk.c b/hw/display/vga_vk.c
 new file mode 100644
-index 0000000000..399cf9e481
+index 0000000000..783954a6f6
 --- /dev/null
 +++ b/hw/display/vga_vk.c
-@@ -0,0 +1,673 @@
+@@ -0,0 +1,676 @@
 +/*
 + * Host Vulkan transport shared by the experimental NV31 and RV350 models.
 + * Each device owns a pipeline, command buffer, fence and storage buffers.
 + * Guest formats and VRAM addressing are handled by the respective callers.
++ *
++ * Copyright (c) 2027 MoeRain Software Developments
++ *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
 +#include "qemu/osdep.h"
@@ -25410,12 +25463,15 @@ index 0000000000..399cf9e481
 +}
 diff --git a/hw/display/vga_vk.h b/hw/display/vga_vk.h
 new file mode 100644
-index 0000000000..c6c70336c1
+index 0000000000..c00a103374
 --- /dev/null
 +++ b/hw/display/vga_vk.h
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,51 @@
 +/*
 + * Synchronous Vulkan transport for the local PCI VGA models.
++ *
++ * Copyright (c) 2027 MoeRain Software Developments
++ *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */
 +#ifndef HW_DISPLAY_VGA_VK_H
@@ -64543,16 +64599,18 @@ index 0000000000..f329f05727
 +};
 diff --git a/tests/qtest/rv350-test.c b/tests/qtest/rv350-test.c
 new file mode 100644
-index 0000000000..994bb184d7
+index 0000000000..044b5628fd
 --- /dev/null
 +++ b/tests/qtest/rv350-test.c
-@@ -0,0 +1,8228 @@
+@@ -0,0 +1,8230 @@
 +/*
 + * QTest coverage for the RV350 (Radeon 9600 Pro) PCI device, phase 1.
 + *
 + * The test intentionally uses the PC config-space mechanism (0xcf8/0xcfc) and
 + * the guest-visible BARs, not internal QEMU objects.  That keeps the checks
 + * focused on the same interface a guest driver sees.
++ *
++ * Copyright (c) 2027 MoeRain Software Developments
 + *
 + * SPDX-License-Identifier: GPL-2.0-or-later
 + */

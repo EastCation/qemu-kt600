@@ -21,6 +21,21 @@ QEMU 项目当前的政策（[`docs/devel/code-provenance.rst`](https://gitlab.c
 
 ## 许可证
 
+### 下游新增实现的版权与署名
+
+本项目新增的 RV350 设备模型、着色器、共享 Vulkan 传输层及配套 RV350
+回归测试中的原创部分标注：`Copyright (c) 2027 MoeRain Software Developments`。
+此声明仅覆盖本项目新增实现，不替代或移除既有作者的版权、来源及许可证声明。
+
+QEMU Project 提供上游模拟器及基础设施；上游代码继续保留各文件中的原有
+权利人声明，遵循对应许可证，不将全部上游代码统一改署为本项目所有。
+
+ATI Technologies Inc. 为 Radeon/RV350 硬件及相关原始资料的来源方之一。
+引用寄存器资料或独立实现硬件行为不构成 ATI 对本项目新增代码的版权署名。
+如实际采用 ATI 或其他第三方的受版权保护代码，应保留其原有版权和许可条款，
+并记录具体来源；添加署名不代表获得专有代码或专利方法的使用许可。
+当前新增的 MoeRain 声明不表示本项目获得 ATI 授权或背书。
+
 - QEMU 相关补丁：**GPL-2.0-or-later**（与 QEMU 上游一致）。
 - SeaAwardBIOS 相关补丁：遵循
   [SeaAwardBIOS](https://github.com/EastCation/SeaAwardBIOS) 的许可证。
